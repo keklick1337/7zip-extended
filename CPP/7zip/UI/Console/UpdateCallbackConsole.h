@@ -122,6 +122,8 @@ public:
   bool PasswordIsDefined;
   bool AskPassword;
   UString Password;
+  // by keklick1337
+  HRESULT CryptoPasswordListIsUsed(Int32 *isUsed);
   #endif
 
   CUpdateCallbackConsole():

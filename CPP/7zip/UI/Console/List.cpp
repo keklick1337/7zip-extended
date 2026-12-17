@@ -201,8 +201,8 @@ static const CFieldInfoInit kStandardFieldTable[] =
   { kpidPath, "Name", kLeft, kLeft, 2, 24 }
 };
 
-const unsigned kNumSpacesMax = 32; // it must be larger than max CFieldInfoInit.Width
-static const char *g_Spaces =
+static const unsigned kNumSpacesMax = 32; // it must be larger than max CFieldInfoInit.Width
+static const char * const g_Spaces =
 "                                " ;
 
 static void PrintSpaces(unsigned numSpaces)
@@ -363,7 +363,7 @@ struct CListStat2
     NumDirs += st.NumDirs;
   }
   UInt64 GetNumStreams() const { return MainFiles.NumFiles + AltStreams.NumFiles; }
-  CListStat &GetStat(bool altStreamsMode) { return altStreamsMode ? AltStreams : MainFiles; }
+  CListStat &GetStat(bool altStreamsMode) Z7_lifetimebound { return altStreamsMode ? AltStreams : MainFiles; }
 };
 
 class CFieldPrinter
@@ -1082,6 +1082,7 @@ HRESULT ListArchives(
     bool enableHeaders, bool techMode,
     #ifndef Z7_NO_CRYPTO
     bool &passwordEnabled, UString &password,
+    CPasswordReader *passwordReader,
     #endif
     #ifndef Z7_SFX
     const CObjectVector<CProperty> *props,
@@ -1161,6 +1162,12 @@ HRESULT ListArchives(
 
     openCallback.PasswordIsDefined = passwordEnabled;
     openCallback.Password = password;
+
+    // by keklick1337: the password list (-fp). A new COpenCallbackConsole object is created for every
+    // archive, so the list is read from its first line for each archive.
+    openCallback.CmdLinePasswordIsDefined = passwordEnabled;
+    openCallback.CmdLinePassword = password;
+    openCallback.SetPasswordReader(passwordReader);
 
     #endif
 

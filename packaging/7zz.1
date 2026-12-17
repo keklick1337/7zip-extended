@@ -1,0 +1,263 @@
+.TH 7ZZ 1 "2026-11-06" "7-Zip 26.06" "User Commands"
+.SH NAME
+7zz \- console version of 7-Zip (7zip\-extended build with a password list and tail masks)
+.SH SYNOPSIS
+.B 7zz
+.I command
+.RI [ switches... ]
+.I archive_name
+.RI [ file_names... ]
+.RI [ @listfile ]
+.SH DESCRIPTION
+7\-Zip is a file archiver with a high compression ratio. \fB7zz\fR is its stand\-alone
+console version: it handles 7z, zip, gzip, bzip2, xz, tar and many other archive formats.
+.PP
+This build (\fB7zip\-extended\fR) adds two features to the original console version:
+.TP
+.BI \-fp {FileWithPassword[s]}
+Try every password from a list file (one password per line, UTF\-8) to open an
+encrypted archive. A password given with \fB\-p\fR is tried first. When a password from
+the list works, the message
+.RS
+.RS
+.B Password '<password>' is valid for archive
+.RE
+is printed once per archive. The password list is used by the extract (\fBx\fR, \fBe\fR),
+test (\fBt\fR) and list (\fBl\fR) commands. If several archives are processed in one run
+(for example \fB7zz t '*.7z' \-fp list.txt\fR), every archive is tried with the whole list.
+.br
+The data of an encrypted archive is checked (CRC) before anything is written to disk,
+so a wrong password never produces files or error messages.
+.RE
+.TP
+.BI <mask>$?
+A question mark and a dollar sign at the end of an inclusion mask (\fB\-i\fR) mean that
+the mask is matched against the tail of the item path, files only. Example:
+.RS
+.RS
+.nf
+7zz x test.7z \-i'*/*ense*.txt$?' \-ssc\-    (for Linux: quote the mask)
+7zz x test.7z \-i!*/*ense*.txt$? \-ssc\-       (for Windows)
+.fi
+.RE
+extracts every \fI*.txt\fR file whose name contains "ense" and whose parent directory has
+any name, at any depth. Without \fB$?\fR the same mask only matches at the top of the path.
+.RE
+.SH COMMANDS
+.TP
+.B a
+Add files to archive
+.TP
+.B b
+Benchmark
+.TP
+.B d
+Delete files from archive
+.TP
+.B e
+Extract files from archive (without using directory names)
+.TP
+.B h
+Calculate hash values for files
+.TP
+.B i
+Show information about supported formats
+.TP
+.B l
+List contents of archive
+.TP
+.B rn
+Rename files in archive
+.TP
+.B t
+Test integrity of archive
+.TP
+.B u
+Update files to archive
+.TP
+.B x
+Extract files with full paths
+.SH SWITCHES
+.TP
+.B \-\-
+Stop switches and @listfile parsing
+.TP
+.BI \-ai [r[\-|0]][m[\-|2]][w[\-]]{@listfile|!wildcard}
+Include archives
+.TP
+.BI \-ax [r[\-|0]][m[\-|2]][w[\-]]{@listfile|!wildcard}
+eXclude archives
+.TP
+.BI \-ao {a|s|t|u}
+set Overwrite mode (a = overwrite all, s = skip, t = rename, u = update)
+.TP
+.B \-an
+disable archive_name field
+.TP
+.BI \-bb [0\-3]
+set output log level
+.TP
+.B \-bd
+disable progress indicator
+.TP
+.BI \-bs {o|e|p}{0|1|2}
+set output stream for output/error/progress line
+.TP
+.B \-bt
+show execution time statistics
+.TP
+.BI \-i [r[\-|0]][m[\-|2]][w[\-]]{@listfile|!wildcard}
+Include filenames. \fB$?\fR at the end of the mask matches the tail of the path (see DESCRIPTION)
+.TP
+.BI \-m {Parameters}
+set compression Method
+.RS
+.TP
+.BI \-mmt [N]
+set number of CPU threads
+.TP
+.BI \-mx [N]
+set compression level: \-mx1 (fastest) ... \-mx9 (ultra)
+.TP
+.BI \-mhe {on|off}
+encrypt file names (7z)
+.RE
+.TP
+.BI \-o {Directory}
+set Output directory
+.TP
+.BI \-p {Password}
+set Password
+.TP
+.BI \-fp {FileWithPassword[s]}
+set a file with passwords, one per line (see DESCRIPTION)
+.TP
+.B \-r[\-|0]
+Recurse subdirectories for name search
+.TP
+.BI \-sa {a|e|s}
+set Archive name mode
+.TP
+.BI \-scc {UTF\-8|WIN|DOS}
+set charset for console input/output
+.TP
+.BI \-scs {UTF\-8|UTF\-16LE|UTF\-16BE|WIN|DOS|{id}}
+set charset for list files
+.TP
+.BI \-scrc [CRC32|CRC64|SHA256|SHA1|XXH64|BLAKE2SP|*]
+set hash function for x, e, h commands
+.TP
+.B \-sdel
+delete files after compression
+.TP
+.B \-seml[.]
+send archive by email
+.TP
+.BI \-sfx [{name}]
+Create SFX archive
+.TP
+.BI \-si [{name}]
+read data from stdin
+.TP
+.B \-slp
+set Large Pages mode
+.TP
+.B \-slt
+show technical information for l (List) command
+.TP
+.B \-snh
+store hard links as links
+.TP
+.B \-snl
+store symbolic links as links
+.TP
+.B \-sni
+store NT security information
+.TP
+.B \-sns[\-]
+store NTFS alternate streams
+.TP
+.B \-so
+write data to stdout
+.TP
+.B \-spd
+disable wildcard matching for file names
+.TP
+.B \-spe
+eliminate duplication of root folder for extract command
+.TP
+.BI \-spf [2]
+use fully qualified file paths
+.TP
+.B \-ssc[\-]
+set sensitive case mode
+.TP
+.B \-sse
+stop archive creating, if it can't open some input file
+.TP
+.B \-ssp
+do not change Last Access Time of source files while archiving
+.TP
+.B \-ssw
+compress shared files
+.TP
+.B \-stl
+set archive timestamp from the most recently modified file
+.TP
+.BI \-stm {HexMask}
+set CPU thread affinity mask (hexadecimal number)
+.TP
+.BI \-stx {Type}
+exclude archive type
+.TP
+.BI \-t {Type}
+Set type of archive
+.TP
+.BI \-u [\-][p#][q#][r#][x#][y#][z#][!newArchiveName]
+Update options
+.TP
+.BI \-v {Size}[b|k|m|g]
+Create volumes
+.TP
+.BI \-w [{path}]
+assign Work directory. Empty path means a temporary directory
+.TP
+.BI \-x [r[\-|0]][m[\-|2]][w[\-]]{@listfile|!wildcard}
+eXclude filenames
+.TP
+.B \-y
+assume Yes on all queries
+.SH EXIT STATUS
+.TP
+.B 0
+No error
+.TP
+.B 1
+Warning (some files were locked, or the operation was cancelled by the user)
+.TP
+.B 2
+Fatal error (for example: wrong password, broken archive)
+.TP
+.B 7
+Command line error
+.TP
+.B 8
+Not enough memory
+.TP
+.B 255
+User stopped the process
+.SH EXAMPLES
+.nf
+7zz a archive.7z dir\\*
+7zz a archive.zip \-mem=AES256 \-pSecret dir\\*
+7zz x archive.7z \-o/opt/out \-y
+7zz x encrypted.7z \-fppasswords.txt \-y        # try all passwords from the list
+7zz t '*.7z' \-fppasswords.txt                   # several archives, one list
+7zz x test.7z \-i'*/*ense*.txt$?' \-ssc\-        # tail mask
+.fi
+.SH SEE ALSO
+7z(1), 7za(1), 7zr(1), p7zip(1)
+.PP
+Documentation of 7\-Zip: https://github.com/ip7z/7zip
+.PP
+This build: https://github.com/keklick1337/7zip-extended

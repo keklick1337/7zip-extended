@@ -1,0 +1,168 @@
+name: Release
+
+# A pushed tag (for example "26.06") builds and tests 7zz on every platform, packages it,
+# installs the Linux packages in clean containers and attaches all files to the GitHub
+# release of the tag (the release is created if it does not exist yet; the files of an
+# existing release are replaced, its description is kept and the checksums are appended).
+#
+# Files: 7zz-<ver>-linux-<arch>.tar.gz, 7zz_<ver>-1_<arch>.deb, 7zz-<ver>-1.<arch>.rpm,
+#        7zz-<ver>-macos-<arch>.tar.gz, 7zz-<ver>-win-<arch>.zip, SHA256SUMS
+
+on:
+  push:
+    tags: ['*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Existing tag to (re)publish'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+env:
+  RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+
+jobs:
+  patch:
+    name: patch-in-sync
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ env.RELEASE_TAG }}
+      - run: scripts/upstream-patch.sh check
+
+  build:
+    name: Build and test
+    uses: ./.github/workflows/build.yml
+
+  package:
+    name: Package
+    needs: [patch, build]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends rpm zip
+
+      - uses: actions/download-artifact@v5
+        with:
+          pattern: 7zz-*
+          path: bin
+
+      - name: Version
+        id: version
+        run: |
+          VERSION="$(sed -n 's/^#define MY_VERSION_NUMBERS "\(.*\)"/\1/p' C/7zVersion.h)"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "version: $VERSION"
+
+      - name: Packages
+        run: |
+          set -e
+          chmod +x bin/*/7zz bin/*/7zz.exe 2>/dev/null || true
+          for arch in x64 arm64 x86 arm ppc64le s390x riscv64; do
+            scripts/package-linux.sh "bin/7zz-linux-$arch/7zz" "$arch" dist
+          done
+          for arch in arm64 x64; do
+            scripts/package-macos.sh "bin/7zz-macos-$arch/7zz" "$arch" dist
+          done
+          for arch in x64 x86 arm64; do
+            scripts/package-windows.sh "bin/7zz-windows-$arch" "$arch" dist
+          done
+          cd dist
+          sha256sum -- * > SHA256SUMS
+          cat SHA256SUMS
+
+      - uses: actions/upload-artifact@v5
+        with:
+          name: release-files
+          path: dist/*
+          if-no-files-found: error
+
+  install:
+    name: install ${{ matrix.image }} ${{ matrix.pkg }}
+    needs: package
+    runs-on: ${{ matrix.runner || 'ubuntu-24.04' }}
+    container: ${{ matrix.image }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { image: 'debian:12',     pkg: '7zz_*_amd64.deb' }
+          - { image: 'debian:13',     pkg: '7zz_*_amd64.deb' }
+          - { image: 'ubuntu:22.04',  pkg: '7zz_*_amd64.deb' }
+          - { image: 'ubuntu:24.04',  pkg: '7zz_*_amd64.deb' }
+          - { image: 'ubuntu:24.04',  pkg: '7zz_*_arm64.deb', runner: ubuntu-24.04-arm }
+          - { image: 'fedora:latest', pkg: '7zz-*.x86_64.rpm' }
+          - { image: 'rockylinux:9',  pkg: '7zz-*.x86_64.rpm' }
+    steps:
+      - uses: actions/download-artifact@v5
+        with:
+          name: release-files
+          path: pkgs
+
+      - name: Install
+        working-directory: pkgs
+        run: |
+          if command -v apt-get > /dev/null; then
+            apt-get update && apt-get install -y ./${{ matrix.pkg }}
+          else
+            dnf install -y ./${{ matrix.pkg }}
+          fi
+
+      - name: Run the installed 7zz
+        run: |
+          7zz | head -3
+          cd "$(mktemp -d)"
+          echo hello > a.txt
+          7zz a -bso0 -pSecret -mhe=on t.7z a.txt
+          printf 'wrong\nSecret\n' > list.txt
+          rm a.txt
+          7zz x -fplist.txt t.7z
+          grep -q hello a.txt
+
+  publish:
+    name: Publish
+    needs: [package, install]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/download-artifact@v5
+        with:
+          name: release-files
+          path: dist
+
+      - name: Upload the files to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          VERSION: ${{ needs.package.outputs.version }}
+        run: |
+          set -e
+          if gh release view "$RELEASE_TAG" > /dev/null 2>&1; then
+            gh release view "$RELEASE_TAG" --json body -q .body | sed '/^### SHA256/,$d' > notes.md
+          else
+            cat > notes.md <<'EOF'
+          7-Zip console version (`7zz`) with the 7zip-extended additions: `-fp<file>` password list and `$?` tail masks. See README.md.
+
+          EOF
+            gh release create "$RELEASE_TAG" --verify-tag --title "7zz $VERSION (7zip-extended)" --notes-file notes.md
+          fi
+          { echo '### SHA256'; echo; echo '```'; cat dist/SHA256SUMS; echo '```'; } >> notes.md
+          gh release upload "$RELEASE_TAG" dist/* --clobber
+          gh release edit "$RELEASE_TAG" --notes-file notes.md

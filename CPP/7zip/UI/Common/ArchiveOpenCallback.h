@@ -26,6 +26,7 @@ Z7_PURE_INTERFACES_BEGIN
   virtual HRESULT Open_CryptoGetTextPassword(BSTR *password) x \
   virtual HRESULT Open_CryptoGetNextPassword(BSTR *password) x /* by abc321*/ \
   virtual HRESULT Print_CryptoPasswordValid() x /* by abc321*/ \
+  virtual HRESULT Open_CryptoPasswordListIsUsed(Int32 *isUsed) x /* by keklick1337*/ \
   /* virtual HRESULT Open_GetPasswordIfAny(bool &passwordIsDefined, UString &password) x */ \
   /* virtual bool Open_WasPasswordAsked() x */ \
   /* virtual void Open_Clear_PasswordWasAsked_Flag() x */  \

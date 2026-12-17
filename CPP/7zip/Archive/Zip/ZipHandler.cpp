@@ -16,6 +16,8 @@
 #include "../../Common/ProgressUtils.h"
 #include "../../Common/StreamObjects.h"
 #include "../../Common/StreamUtils.h"
+// by keklick1337
+#include "../../Common/PasswordList.h"
 
 #include "../../Compress/CopyCoder.h"
 #ifndef Z7_ZIP_LZFSE_DISABLE
@@ -865,6 +867,19 @@ class CZipDecoder
   CObjectVector<CMethodItem> methodItems;
 
   CLzmaDecoder *lzmaDecoderSpec;
+
+  // by keklick1337: decodes the item with the current password (see Decode())
+  HRESULT DecodeItem(
+    DECL_EXTERNAL_CODECS_LOC_VARS
+    CInArchive &archive, const CItemEx &item,
+    ISequentialOutStream *realOutStream,
+    IArchiveExtractCallback *extractCallback,
+    ICompressProgressInfo *compressProgress,
+    #ifndef Z7_ST
+    UInt32 numThreads, UInt64 memUsage,
+    #endif
+    Int32 &res);
+
 public:
   CZipDecoder():
       lzmaDecoderSpec(NULL)
@@ -978,7 +993,7 @@ inline HRESULT StringToBstr(LPCOLESTR src, BSTR *bstr)
 */
 // by abc321
 
-HRESULT CZipDecoder::Decode(
+HRESULT CZipDecoder::DecodeItem(
     DECL_EXTERNAL_CODECS_LOC_VARS
     CInArchive &archive, const CItemEx &item,
     ISequentialOutStream *realOutStream,
@@ -1495,12 +1510,7 @@ HRESULT CZipDecoder::Decode(
 
 	  }
 
-	  if (result == S_OK)
-	  {
-		  if (getNextPassword) {
-			  RINOK(getNextPassword->CryptoPasswordValid())
-		  }
-	  }
+	  // by keklick1337: CryptoPasswordValid() is called from Decode() after the CRC check
 	  // abc321 code /\~
 
     if (result == S_OK)
@@ -1745,6 +1755,66 @@ HRESULT CZipDecoder::Decode(
   return S_OK;
 }
 
+
+// by keklick1337
+// The password list (-fp). The check bytes of the Zip encryption are only one byte
+// (ZipCrypto) or two bytes (AES), so a wrong password passes that check sometimes and
+// the item is then decoded to garbage. If the list is used, an encrypted item is first
+// decoded into a stream that discards the data. Only if the CRC (and, for AES, the
+// authentication value) is correct, the item is decoded again into the output stream.
+// Otherwise the next password of the list is tried, and nothing is written to the files.
+HRESULT CZipDecoder::Decode(
+    DECL_EXTERNAL_CODECS_LOC_VARS
+    CInArchive &archive, const CItemEx &item,
+    ISequentialOutStream *realOutStream,
+    IArchiveExtractCallback *extractCallback,
+    ICompressProgressInfo *compressProgress,
+    #ifndef Z7_ST
+    UInt32 numThreads, UInt64 memUsage,
+    #endif
+    Int32 &res)
+{
+  #ifndef Z7_NO_CRYPTO
+  if (item.IsEncrypted())
+  {
+    if (!getNextPassword)
+      extractCallback->QueryInterface(IID_ICryptoGetNextPassword, (void **)&getNextPassword);
+    if (PasswordList_IsUsed(getNextPassword))
+    {
+      for (;;)
+      {
+        const HRESULT hres = DecodeItem(EXTERNAL_CODECS_VARS
+            archive, item, NULL, extractCallback, compressProgress,
+            #ifndef Z7_ST
+            numThreads, memUsage,
+            #endif
+            res);
+        RINOK(hres)
+        const bool isPasswordError =
+            res == NExtract::NOperationResult::kWrongPassword ||
+            res == NExtract::NOperationResult::kCRCError ||
+            res == NExtract::NOperationResult::kDataError;
+        if (!isPasswordError)
+          break;
+        if (!PasswordList_GetNext(getNextPassword))
+          return S_OK; // the list is finished: the error is reported as usual
+      }
+      if (res == NExtract::NOperationResult::kOK)
+        RINOK(getNextPassword->CryptoPasswordValid())
+      if (!realOutStream) // the test mode: the checked data is not written anywhere
+        return S_OK;
+    }
+  }
+  #endif
+  
+  return DecodeItem(EXTERNAL_CODECS_VARS
+      archive, item, realOutStream, extractCallback, compressProgress,
+      #ifndef Z7_ST
+      numThreads, memUsage,
+      #endif
+      res);
+}
+// by keklick1337 /\~
 
 Z7_COM7F_IMF(CHandler::Extract(const UInt32 *indices, UInt32 numItems,
     Int32 testMode, IArchiveExtractCallback *extractCallback))

@@ -1,0 +1,5 @@
+# the shell scripts must keep LF on Windows runners (core.autocrlf=true there)
+*.sh            text eol=lf
+*.patch         text eol=lf
+tests/**        text eol=lf
+tests/**/*.rar  binary

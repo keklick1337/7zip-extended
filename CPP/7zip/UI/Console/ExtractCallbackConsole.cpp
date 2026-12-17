@@ -548,6 +548,16 @@ Z7_COM7F_IMF(CExtractCallbackConsole::CryptoPasswordValid())
 	return Print_CryptoPasswordValid();
 	COM_TRY_END
 }
+
+// by keklick1337 \/
+Z7_COM7F_IMF(CExtractCallbackConsole::CryptoPasswordListIsUsed(Int32 *isUsed))
+{
+	COM_TRY_BEGIN
+	MT_LOCK
+	return Open_CryptoPasswordListIsUsed(isUsed);
+	COM_TRY_END
+}
+// by keklick1337 /\~
 // by abc321 /\~
 #endif
 
@@ -646,6 +656,12 @@ HRESULT CExtractCallbackConsole::BeforeOpen(const wchar_t *name, bool testMode)
   _needWriteArchivePath = true;
 
   RINOK(CheckBreak2())
+
+  #ifndef Z7_NO_CRYPTO
+  // by keklick1337: every archive of the command line starts with the first password of the list again
+  if (PasswordReader)
+    SetPasswordReader(PasswordReader);
+  #endif
 
   NumTryArcs++;
   ThereIsError_in_Current = false;
@@ -762,7 +778,7 @@ HRESULT CExtractCallbackConsole::OpenResult(
     const CArc &arc = arcLink.Arcs[level];
     const CArcErrorInfo &er = arc.ErrorInfo;
     
-    UInt32 errorFlags = er.GetErrorFlags();
+    const UInt32 errorFlags = er.GetErrorFlags();
 
     if (errorFlags != 0 || !er.ErrorMessage.IsEmpty())
     {
@@ -787,7 +803,11 @@ HRESULT CExtractCallbackConsole::OpenResult(
       if (!er.ErrorMessage.IsEmpty())
       {
         if (_se)
-          *_se << "ERRORS:" << endl << er.ErrorMessage << endl;
+        {
+          *_se << "ERRORS:" << endl;
+          _se->NormalizePrint_UString(er.ErrorMessage);
+          *_se << endl;
+        }
         NumOpenArcErrors++;
         ThereIsError_in_Current = true;
       }
@@ -824,7 +844,11 @@ HRESULT CExtractCallbackConsole::OpenResult(
       if (!er.WarningMessage.IsEmpty())
       {
         if (_so)
-          *_so << "WARNINGS:" << endl << er.WarningMessage << endl;
+        {
+          *_so << "WARNINGS:" << endl;
+          _so->NormalizePrint_UString(er.WarningMessage);
+          *_so << endl;
+        }
         NumOpenArcWarnings++;
         ThereIsWarning_in_Current = true;
       }

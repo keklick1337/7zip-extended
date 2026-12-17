@@ -1,0 +1,31 @@
+name: CI
+
+# Every push to main and every pull request: build and test on all platforms,
+# and check that the tree is exactly "upstream 7-Zip + patches/7zip-extended-<version>.patch".
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  patch:
+    name: patch-in-sync
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+      - name: upstream + patch == tree
+        run: scripts/upstream-patch.sh check
+
+  build:
+    name: Build and test
+    uses: ./.github/workflows/build.yml

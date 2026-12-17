@@ -7,6 +7,11 @@
 #include "../../../Common/ComTry.h"
 
 #include "../../Common/ProgressUtils.h"
+// by keklick1337
+#include "../../Common/PasswordList.h"
+#include "../../Common/StreamUtils.h"
+#include "../../Common/StreamObjects.h"
+#include "../Common/OutStreamWithCRC.h"
 
 #include "7zDecode.h"
 #include "7zHandler.h"
@@ -212,6 +217,28 @@ HRESULT CFolderOutStream::FlushCorrupted(Int32 callbackOperationResult)
   return S_OK;
 }
 
+// by keklick1337 \/
+// Checks the CRCs of the files [firstFile, firstFile + numFiles) in the decoded data of a folder.
+// The sizes of these files sum up to dataSize. Files without a CRC are not checked.
+static bool CheckFilesCrc(const CDbEx &db, UInt32 firstFile, UInt32 numFiles,
+    const Byte *data, size_t dataSize)
+{
+  size_t pos = 0;
+  for (; numFiles != 0; firstFile++, numFiles--)
+  {
+    const CFileItem &fi = db.Files[firstFile];
+    const UInt64 size = fi.Size;
+    if (size > dataSize - pos)
+      return false;
+    if (fi.CrcDefined && !fi.IsDir)
+      if (CrcCalc(data + pos, (size_t)size) != fi.Crc)
+        return false;
+    pos += (size_t)size;
+  }
+  return (pos == dataSize);
+}
+// by keklick1337 /\~
+
 /*
 Z7_COM7F_IMF(CFolderOutStream::GetSubStreamSize(UInt64 subStream, UInt64 *value))
 {
@@ -317,6 +344,9 @@ Z7_COM7F_IMF(CHandler::Extract(const UInt32 *indices, UInt32 numItems,
     const CNum folderIndex = _db.FileIndexToFolderIndexMap[fileIndex];
 
     UInt32 numSolidFiles = 1;
+    #ifndef Z7_NO_CRYPTO
+    UInt32 verify_firstFile = 0, verify_numFiles = 0; // by keklick1337
+    #endif
 
     if (folderIndex != kNumNoIndex)
     {
@@ -338,6 +368,12 @@ Z7_COM7F_IMF(CHandler::Extract(const UInt32 *indices, UInt32 numItems,
       
       for (k = fileIndex; k < nextFile; k++)
         curUnpacked += _db.Files[k].Size;
+
+      // by keklick1337: the files whose data is decoded by this iteration of the loop
+      #ifndef Z7_NO_CRYPTO
+      verify_firstFile = fileIndex;
+      verify_numFiles = nextFile - fileIndex;
+      #endif
     }
 
     {
@@ -375,27 +411,142 @@ Z7_COM7F_IMF(CHandler::Extract(const UInt32 *indices, UInt32 numItems,
         bool isEncrypted = false;
         bool passwordIsDefined = false;
         UString_Wipe password;
+
+        // by keklick1337 \/
+        // The password list (-fp). An archive WITHOUT encrypted headers learns the password
+        // only here, when its data is decoded. If the list is used, the folder is decoded into
+        // a temporary stream first and the CRCs of the files are checked there. Only a folder
+        // that passed the check is written to the output files, so a wrong password produces
+        // neither files nor error messages, and the next password of the list is tried.
+        // Small folders are kept in memory, big ones are decoded twice.
+        const bool verifyPassword =
+            (folderIndex != kNumNoIndex)
+            && getNextPassword
+            && IsFolderEncrypted(folderIndex)
+            && PasswordList_IsUsed(getNextPassword);
+        
+        bool useMem = false;
+        bool useDiscard = false;
+        CByteBuffer memBuf;
+        CMyComPtr2_Create<ISequentialOutStream, CBufPtrSeqOutStream> memStream;
+        CMyComPtr2_Create<ISequentialOutStream, COutStreamWithCRC> discardStream;
+        if (verifyPassword && curUnpacked <= kPasswordList_VerifyInMem_MaxSize)
+        {
+          try
+          {
+            memBuf.Alloc((size_t)curUnpacked);
+            useMem = true;
+          }
+          catch (...)
+          {
+            memBuf.Alloc(0);
+            useMem = false;
+          }
+        }
+        if (verifyPassword && !useMem)
+          useDiscard = true;
       #endif
 
       bool dataAfterEnd_Error = false;
+      HRESULT result = S_OK;
 
-      const HRESULT result = decoder.Decode(
-          EXTERNAL_CODECS_VARS
-          _inStream,
-          _db.ArcInfo.DataStartPosition,
-          _db, folderIndex,
-          &curUnpacked,
+      for (;;)
+      {
+        dataAfterEnd_Error = false;
+        
+        CMyComPtr<ISequentialOutStream> decodeStream = outStream;
+        #ifndef Z7_NO_CRYPTO
+        if (useMem)
+        {
+          memStream->Init(memBuf, memBuf.Size());
+          decodeStream = memStream;
+        }
+        else if (useDiscard)
+        {
+          discardStream->SetStream(NULL);
+          discardStream->Init(true);
+          decodeStream = discardStream;
+        }
+        #endif
+        
+        result = decoder.Decode(
+            EXTERNAL_CODECS_VARS
+            _inStream,
+            _db.ArcInfo.DataStartPosition,
+            _db, folderIndex,
+            &curUnpacked,
 
-          outStream,
-          lps,
-          NULL // *inStreamMainRes
-          , dataAfterEnd_Error
-          
-          Z7_7Z_DECODER_CRYPRO_VARS
-          #if !defined(Z7_ST)
-            , true, _numThreads, _memUsage_Decompress
-          #endif
-          );
+            decodeStream,
+            lps,
+            NULL // *inStreamMainRes
+            , dataAfterEnd_Error
+            
+            Z7_7Z_DECODER_CRYPRO_VARS
+            #if !defined(Z7_ST)
+              , true, _numThreads, _memUsage_Decompress
+            #endif
+            );
+
+        #ifndef Z7_NO_CRYPTO
+        if (!verifyPassword)
+          break;
+        
+        bool ok = (result == S_OK && !dataAfterEnd_Error);
+        if (ok && useMem)
+          ok = memStream->GetPos() == curUnpacked
+              && CheckFilesCrc(_db, verify_firstFile, verify_numFiles,
+                  memBuf, memBuf.Size());
+        else if (ok && useDiscard)
+        {
+          // the CRC of the whole folder is optional in 7z archives; it can be checked only
+          // if the whole folder was decoded. The CRCs of the files are checked in the second pass.
+          if (_db.FolderCRCs.ValidAndDefined(folderIndex)
+              && curUnpacked == _db.GetFolderUnpackSize(folderIndex))
+            ok = (discardStream->GetCRC() == _db.FolderCRCs.Vals[folderIndex]);
+        }
+        
+        if (ok)
+        {
+          // the password is right: put the checked data to the files
+          if (useMem)
+            result = WriteStream(outStream, memBuf, memBuf.Size());
+          else
+          {
+            dataAfterEnd_Error = false;
+            result = decoder.Decode(
+                EXTERNAL_CODECS_VARS
+                _inStream,
+                _db.ArcInfo.DataStartPosition,
+                _db, folderIndex,
+                &curUnpacked,
+
+                outStream,
+                lps,
+                NULL // *inStreamMainRes
+                , dataAfterEnd_Error
+                
+                Z7_7Z_DECODER_CRYPRO_VARS
+                #if !defined(Z7_ST)
+                  , true, _numThreads, _memUsage_Decompress
+                #endif
+                );
+          }
+          break;
+        }
+        
+        // the password is wrong: try the next password of the list
+        if (isEncrypted && PasswordList_GetNext(getNextPassword))
+          continue;
+        
+        if (result == S_OK) // the data was decoded, but its CRC is wrong
+          result = S_FALSE;
+        break;
+        #endif
+        
+        #ifdef Z7_NO_CRYPTO
+        break;
+        #endif
+      }
 
       if (result == S_FALSE || result == E_NOTIMPL || dataAfterEnd_Error)
       {
@@ -426,6 +577,16 @@ Z7_COM7F_IMF(CHandler::Extract(const UInt32 *indices, UInt32 numItems,
       
       if (result != S_OK)
         return result;
+
+      #ifndef Z7_NO_CRYPTO
+      // by keklick1337 (26.06 port fix) \/
+      // An archive without encrypted headers learns the password only here, when
+      // its data folder is decoded successfully: report that the password is valid
+      // (the console prints it once per archive when -fp is used).
+      if (isEncrypted && getNextPassword)
+        RINOK(getNextPassword->CryptoPasswordValid())
+      // by keklick1337 /\~
+      #endif
 
       RINOK(folderOutStream->FlushCorrupted(NExtract::NOperationResult::kDataError))
       continue;

@@ -130,6 +130,14 @@ HRESULT COpenCallbackConsole::Print_CryptoPasswordValid()
 }
 // by abc321 /\~
 
+// by keklick1337 \/
+HRESULT COpenCallbackConsole::Open_CryptoPasswordListIsUsed(Int32 *isUsed)
+{
+	*isUsed = BoolToInt(PasswordReader != NULL);
+	return S_OK;
+}
+// by keklick1337 /\~
+
 /*
 HRESULT COpenCallbackConsole::Open_GetPasswordIfAny(bool &passwordIsDefined, UString &password)
 {

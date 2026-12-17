@@ -800,7 +800,93 @@ static void PrintHexId(CStdOutStream &so, UInt64 id)
 }
 
 #ifndef _WIN32
+#include <sys/resource.h>
 void Set_ModuleDirPrefix_From_ProgArg0(const char *s);
+#endif
+
+#ifndef Z7_NO_CRYPTO
+// by abc321 \/ (made a function by keklick1337, so that the list command can use it too)
+// The -fp{FileWithPassword[s]} switch: finds the file with the passwords
+// and creates the reader for it. Returns NULL, if there is no such file.
+static CPasswordReader *CreatePasswordFileReader(
+    const CArcCmdLineOptions &options,
+    CStdOutStream *percentsStream, unsigned consoleWidth)
+{
+  if (!options.PasswordFileEnabled)
+    return NULL;
+
+  HRESULT res;
+  CExtractScanConsole scan;
+  scan.Init(options.EnableHeaders ? g_StdStream : NULL,
+      g_ErrStream, percentsStream,
+      options.DisablePercents);
+  scan.SetWindowWidth(consoleWidth);
+
+  if (g_StdStream && options.EnableHeaders)
+    *g_StdStream << "Scanning the drive for file with passwords:" << endl;
+
+  scan.StartScanning();
+
+  FStringVector paths;
+  UStringVector fullPaths;
+  CDirItemsStat st;
+  {
+    CDirItems dirItems;
+    dirItems.Callback = &scan; // NULL;
+
+    {
+      NWildcard::CCensor arcCensor;
+      arcCensor.AddPreItem_NoWildcard(options.PasswordFile);
+      arcCensor.AddPathsToCensor(NWildcard::k_RelatPath);
+
+      res = EnumerateItems(
+          arcCensor,
+          NWildcard::k_RelatPath,
+          UString(), // addPathPrefix
+          dirItems
+      );
+      st = dirItems.Stat;
+      //RINOK(res)
+    }
+
+    FOR_VECTOR(i, dirItems.Items)
+    {
+      const CDirItem &dirItem = dirItems.Items[i];
+      if (!dirItem.IsDir())
+        paths.Add(dirItems.GetPhyPath(i));
+    }
+  }
+
+  if (paths.Size() > 0) {
+    unsigned i;
+
+    for (i = 0; i < paths.Size(); i++)
+    {
+      FString fullPath;
+      NFile::NDir::MyGetFullPathName(paths[i], fullPath);
+      fullPaths.Add(fs2us(fullPath));
+    }
+  }
+
+  scan.CloseScanning();
+  if (res == S_OK)
+  {
+    if (fullPaths.Size() > 0) {
+      if (options.EnableHeaders)
+        scan.PrintStat(st);
+    }
+    // by keklick1337: check that the file was found (the original code indexed an empty vector)
+    if (fullPaths.Size() > 0)
+    {
+      CPasswordReader *reader = new CPasswordReader(us2fs(fullPaths[0]));
+      if (reader->IsOpen())
+        return reader;
+      delete reader;
+    }
+  }
+  return NULL;
+}
+// by abc321 /\~
 #endif
 
 int Main2(
@@ -821,6 +907,27 @@ int Main2(
   #if defined(_WIN32) && !defined(UNDER_CE)
   SetFileApisToOEM();
   #endif
+
+#if 1 && !defined(_WIN32)
+  {
+    // We increase RLIMIT_NOFILE because a high limit makes it easier for 7-Zip to work with multi-volume archives.
+    struct rlimit a;
+    const int kType = RLIMIT_NOFILE;
+    if (!getrlimit(kType, &a))
+    {
+      // printf("\nrlim_cur=%8lld rlim_max=%8lld \n", (long long)a.rlim_cur, (long long)a.rlim_max);
+      unsigned newVal = 1 << 12; // rlim_t : it's new soft limit
+      if (newVal > a.rlim_cur && a.rlim_cur < a.rlim_max)
+      {
+        if (newVal > a.rlim_max)
+          newVal = (unsigned)a.rlim_max;
+        a.rlim_cur = newVal;
+        setrlimit(kType, &a);
+        // if (!getrlimit(kType, &a)) printf("\nrlim_cur=%8lld rlim_max=%8lld \n", (long long)a.rlim_cur, (long long)a.rlim_max);
+      }
+    }
+  }
+#endif
 
   #ifdef ENV_HAVE_LOCALE
   // printf("\nBefore SetLocale() : %s\n", IsNativeUtf8() ? "NATIVE UTF-8" : "IS NOT NATIVE UTF-8");
@@ -1331,91 +1438,19 @@ int Main2(
       CExtractCallbackConsole *ecs = new CExtractCallbackConsole;
       CMyComPtr<IFolderArchiveExtractCallback> extractCallback = ecs;
 
-	  // by abc321 \/
+      // by abc321 \/ (the code was moved to CreatePasswordFileReader() by keklick1337)
       #ifndef Z7_NO_CRYPTO
-	  if (options.PasswordFileEnabled) {
-		  HRESULT res;
-		  CExtractScanConsole scan;
-		  scan.Init(options.EnableHeaders ? g_StdStream : NULL,
-			  g_ErrStream, percentsStream,
-			  options.DisablePercents);
-		  scan.SetWindowWidth(consoleWidth);
-
-		  if (g_StdStream && options.EnableHeaders)
-			  *g_StdStream << "Scanning the drive for file with passwords:" << endl;
-
-		  scan.StartScanning();
-
-		  FStringVector paths;
-		  UStringVector fullPaths;
-		  CDirItemsStat st;
-		  {
-			  CDirItems dirItems;
-			  dirItems.Callback = &scan; // NULL;
-
-			  {
-				  NWildcard::CCensor arcCensor;
-				  arcCensor.AddPreItem_NoWildcard(options.PasswordFile);
-				  arcCensor.AddPathsToCensor(NWildcard::k_RelatPath);
-
-				  res = EnumerateItems(
-					  arcCensor,
-					  NWildcard::k_RelatPath,
-					  UString(), // addPathPrefix
-					  dirItems
-				  );
-				  st = dirItems.Stat;
-				  //RINOK(res)
-			  }
-
-			  FOR_VECTOR(i, dirItems.Items)
-			  {
-				  const CDirItem &dirItem = dirItems.Items[i];
-				  if (!dirItem.IsDir())
-					  paths.Add(dirItems.GetPhyPath(i));
-			  }
-		  }
-
-		  if (paths.Size() > 0) {
-			  unsigned i;
-
-			  for (i = 0; i < paths.Size(); i++)
-			  {
-				  FString fullPath;
-				  NFile::NDir::MyGetFullPathName(paths[i], fullPath);
-				  fullPaths.Add(fs2us(fullPath));
-			  }
-		  }
-
-		  scan.CloseScanning();
-		  if (res == S_OK)
-		  {
-			  if (fullPaths.Size() > 0) {
-				  if (options.EnableHeaders)
-					  scan.PrintStat(st);
-			  }
-
-			  options.PasswordFile = fullPaths[0];
-			  ecs->PasswordReader = new CPasswordReader(options.PasswordFile);
-			  if (!options.PasswordEnabled) {
-				  ecs->PasswordReader->GetNextPassword(&options.Password);
-				  if (wcslen(options.Password) > 0) {
-					  options.PasswordEnabled = true;
-					  ecs->PasswordBruteforced = true;
-				  }
-			  }
-		  }
-		  else {
-			  options.PasswordFileEnabled = false;
-			  options.PasswordFile = "";
-		  }
-	  }
+      CPasswordReader *passwordReader = CreatePasswordFileReader(options, percentsStream, consoleWidth);
       #endif
-	  // by abc321 /\~
+      // by abc321 /\~
 
       #ifndef Z7_NO_CRYPTO
       ecs->PasswordIsDefined = options.PasswordEnabled;
       ecs->Password = options.Password;
+      // by keklick1337: the password list (-fp) is used after the -p password
+      ecs->CmdLinePasswordIsDefined = options.PasswordEnabled;
+      ecs->CmdLinePassword = options.Password;
+      ecs->SetPasswordReader(passwordReader);
       #endif
 
       ecs->Init(g_StdStream, g_ErrStream, percentsStream, options.DisablePercents);
@@ -1584,6 +1619,11 @@ int Main2(
       lo.ExcludeFileItems = options.Censor.ExcludeFileItems;
       lo.DisablePercents = options.DisablePercents;
 
+      #ifndef Z7_NO_CRYPTO
+      // by keklick1337: the password list (-fp) is also used by the list command
+      CPasswordReader *passwordReader = CreatePasswordFileReader(options, percentsStream, consoleWidth);
+      #endif
+
       hresultMain = ListArchives(
           lo,
           codecs,
@@ -1600,6 +1640,7 @@ int Main2(
           #ifndef Z7_NO_CRYPTO
           options.PasswordEnabled,
           options.Password,
+          passwordReader, // by keklick1337
           #endif
           &options.Properties,
           numErrors, numWarnings);
@@ -1713,6 +1754,12 @@ int Main2(
     );
 
   ThrowException_if_Error(hresultMain);
+  
+#ifdef Z7_EXTERNAL_CODECS
+  // for __clang_major__ >= 23 : for "-Wlifetime-safety-dangling-global" warning suppression
+  // we clear global pointer to local _externalCodecs:
+  g_ExternalCodecs_Ptr = NULL;
+#endif
 
   return retCode;
 }

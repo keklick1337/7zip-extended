@@ -53,7 +53,11 @@ Z7_IFACE_CONSTR_PASSWORD(ICryptoGetTextPassword2, 0x11)
 // by abc321 \/
 #define Z7_IFACEM_ICryptoGetNextPassword(x) \
   x(CryptoGetNextPassword(BSTR *password)) \
-  x(CryptoPasswordValid())
+  x(CryptoPasswordValid()) \
+  /* by keklick1337: (*isUsed != 0) if the caller is going through a password list (-fp),   */ \
+  /* so the archive handler can decode into a temporary stream first and check the CRC     */ \
+  /* before any data is written to the output files                                        */ \
+  x(CryptoPasswordListIsUsed(Int32 *isUsed))
 Z7_IFACE_CONSTR_PASSWORD(ICryptoGetNextPassword, 0x12)
 // by abc321 /\~
 

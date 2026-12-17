@@ -7,6 +7,8 @@
 
 #include "../Common/LoadCodecs.h"
 
+class CPasswordReader; // by keklick1337 (-fp password list)
+
 struct CListOptions
 {
   bool ExcludeDirItems;
@@ -32,6 +34,7 @@ HRESULT ListArchives(
     bool enableHeaders, bool techMode,
   #ifndef Z7_NO_CRYPTO
     bool &passwordEnabled, UString &password,
+    CPasswordReader *passwordReader, // by keklick1337: the -fp password list
   #endif
   #ifndef Z7_SFX
     const CObjectVector<CProperty> *props,

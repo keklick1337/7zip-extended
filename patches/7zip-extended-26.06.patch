@@ -1,0 +1,2209 @@
+7zip-extended 26.06: -fp password list and $? tail masks for the console 7zz.
+Original changes by YSergey (abc321), ported to 26.06 and extended by keklick1337.
+
+Base: https://github.com/ip7z/7zip/releases/download/26.06/7z2606-src.tar.xz (text files converted CRLF -> LF)
+Apply: cd 7z2606-src && patch -p1 < 7zip-extended-26.06.patch
+
+diff -ruN a/C/7zVersion.h b/C/7zVersion.h
+--- a/C/7zVersion.h
++++ b/C/7zVersion.h
+@@ -15,7 +15,8 @@
+ #undef MY_VERSION_COPYRIGHT_DATE
+ #define MY_AUTHOR_NAME "Igor Pavlov"
+ #define MY_COPYRIGHT_PD "Igor Pavlov : Public domain"
+-#define MY_COPYRIGHT_CR "Copyright (c) 1999-2026 Igor Pavlov"
++//#define MY_COPYRIGHT_CR "Copyright (c) 1999-2026 Igor Pavlov"
++#define MY_COPYRIGHT_CR "Copyright (c) 1999-2026 Igor Pavlov. Patched by YSergey (abc321) and updated by Vladislav Tislenko (keklick1337)"
+ 
+ #ifdef USE_COPYRIGHT_CR
+   #define MY_COPYRIGHT MY_COPYRIGHT_CR
+diff -ruN a/CPP/7zip/Archive/7z/7zDecode.cpp b/CPP/7zip/Archive/7z/7zDecode.cpp
+--- a/CPP/7zip/Archive/7z/7zDecode.cpp
++++ b/CPP/7zip/Archive/7z/7zDecode.cpp
+@@ -431,6 +431,8 @@
+         isEncrypted = true;
+         if (!getTextPassword)
+           return E_NOTIMPL;
++        if (!getNextPassword) // by abc321
++          return E_NOTIMPL; // by abc321
+         CMyComBSTR_Wipe passwordBSTR;
+         RINOK(getTextPassword->CryptoGetTextPassword(&passwordBSTR))
+         passwordIsDefined = true;
+diff -ruN a/CPP/7zip/Archive/7z/7zExtract.cpp b/CPP/7zip/Archive/7z/7zExtract.cpp
+--- a/CPP/7zip/Archive/7z/7zExtract.cpp
++++ b/CPP/7zip/Archive/7z/7zExtract.cpp
+@@ -7,6 +7,11 @@
+ #include "../../../Common/ComTry.h"
+ 
+ #include "../../Common/ProgressUtils.h"
++// by keklick1337
++#include "../../Common/PasswordList.h"
++#include "../../Common/StreamUtils.h"
++#include "../../Common/StreamObjects.h"
++#include "../Common/OutStreamWithCRC.h"
+ 
+ #include "7zDecode.h"
+ #include "7zHandler.h"
+@@ -212,6 +217,28 @@
+   return S_OK;
+ }
+ 
++// by keklick1337 \/
++// Checks the CRCs of the files [firstFile, firstFile + numFiles) in the decoded data of a folder.
++// The sizes of these files sum up to dataSize. Files without a CRC are not checked.
++static bool CheckFilesCrc(const CDbEx &db, UInt32 firstFile, UInt32 numFiles,
++    const Byte *data, size_t dataSize)
++{
++  size_t pos = 0;
++  for (; numFiles != 0; firstFile++, numFiles--)
++  {
++    const CFileItem &fi = db.Files[firstFile];
++    const UInt64 size = fi.Size;
++    if (size > dataSize - pos)
++      return false;
++    if (fi.CrcDefined && !fi.IsDir)
++      if (CrcCalc(data + pos, (size_t)size) != fi.Crc)
++        return false;
++    pos += (size_t)size;
++  }
++  return (pos == dataSize);
++}
++// by keklick1337 /\~
++
+ /*
+ Z7_COM7F_IMF(CFolderOutStream::GetSubStreamSize(UInt64 subStream, UInt64 *value))
+ {
+@@ -317,6 +344,9 @@
+     const CNum folderIndex = _db.FileIndexToFolderIndexMap[fileIndex];
+ 
+     UInt32 numSolidFiles = 1;
++    #ifndef Z7_NO_CRYPTO
++    UInt32 verify_firstFile = 0, verify_numFiles = 0; // by keklick1337
++    #endif
+ 
+     if (folderIndex != kNumNoIndex)
+     {
+@@ -338,6 +368,12 @@
+       
+       for (k = fileIndex; k < nextFile; k++)
+         curUnpacked += _db.Files[k].Size;
++
++      // by keklick1337: the files whose data is decoded by this iteration of the loop
++      #ifndef Z7_NO_CRYPTO
++      verify_firstFile = fileIndex;
++      verify_numFiles = nextFile - fileIndex;
++      #endif
+     }
+ 
+     {
+@@ -362,8 +398,11 @@
+ 
+     #ifndef Z7_NO_CRYPTO
+     CMyComPtr<ICryptoGetTextPassword> getTextPassword;
++    CMyComPtr<ICryptoGetNextPassword> getNextPassword; // by abc321
+     if (extractCallback)
+       extractCallback.QueryInterface(IID_ICryptoGetTextPassword, &getTextPassword);
++    if (extractCallback) // by abc321
++      extractCallback.QueryInterface(IID_ICryptoGetNextPassword, &getNextPassword); // by abc321
+     #endif
+ 
+     try
+@@ -372,27 +411,142 @@
+         bool isEncrypted = false;
+         bool passwordIsDefined = false;
+         UString_Wipe password;
++
++        // by keklick1337 \/
++        // The password list (-fp). An archive WITHOUT encrypted headers learns the password
++        // only here, when its data is decoded. If the list is used, the folder is decoded into
++        // a temporary stream first and the CRCs of the files are checked there. Only a folder
++        // that passed the check is written to the output files, so a wrong password produces
++        // neither files nor error messages, and the next password of the list is tried.
++        // Small folders are kept in memory, big ones are decoded twice.
++        const bool verifyPassword =
++            (folderIndex != kNumNoIndex)
++            && getNextPassword
++            && IsFolderEncrypted(folderIndex)
++            && PasswordList_IsUsed(getNextPassword);
++        
++        bool useMem = false;
++        bool useDiscard = false;
++        CByteBuffer memBuf;
++        CMyComPtr2_Create<ISequentialOutStream, CBufPtrSeqOutStream> memStream;
++        CMyComPtr2_Create<ISequentialOutStream, COutStreamWithCRC> discardStream;
++        if (verifyPassword && curUnpacked <= kPasswordList_VerifyInMem_MaxSize)
++        {
++          try
++          {
++            memBuf.Alloc((size_t)curUnpacked);
++            useMem = true;
++          }
++          catch (...)
++          {
++            memBuf.Alloc(0);
++            useMem = false;
++          }
++        }
++        if (verifyPassword && !useMem)
++          useDiscard = true;
+       #endif
+ 
+       bool dataAfterEnd_Error = false;
++      HRESULT result = S_OK;
++
++      for (;;)
++      {
++        dataAfterEnd_Error = false;
++        
++        CMyComPtr<ISequentialOutStream> decodeStream = outStream;
++        #ifndef Z7_NO_CRYPTO
++        if (useMem)
++        {
++          memStream->Init(memBuf, memBuf.Size());
++          decodeStream = memStream;
++        }
++        else if (useDiscard)
++        {
++          discardStream->SetStream(NULL);
++          discardStream->Init(true);
++          decodeStream = discardStream;
++        }
++        #endif
++        
++        result = decoder.Decode(
++            EXTERNAL_CODECS_VARS
++            _inStream,
++            _db.ArcInfo.DataStartPosition,
++            _db, folderIndex,
++            &curUnpacked,
++
++            decodeStream,
++            lps,
++            NULL // *inStreamMainRes
++            , dataAfterEnd_Error
++            
++            Z7_7Z_DECODER_CRYPRO_VARS
++            #if !defined(Z7_ST)
++              , true, _numThreads, _memUsage_Decompress
++            #endif
++            );
+ 
+-      const HRESULT result = decoder.Decode(
+-          EXTERNAL_CODECS_VARS
+-          _inStream,
+-          _db.ArcInfo.DataStartPosition,
+-          _db, folderIndex,
+-          &curUnpacked,
+-
+-          outStream,
+-          lps,
+-          NULL // *inStreamMainRes
+-          , dataAfterEnd_Error
+-          
+-          Z7_7Z_DECODER_CRYPRO_VARS
+-          #if !defined(Z7_ST)
+-            , true, _numThreads, _memUsage_Decompress
+-          #endif
+-          );
++        #ifndef Z7_NO_CRYPTO
++        if (!verifyPassword)
++          break;
++        
++        bool ok = (result == S_OK && !dataAfterEnd_Error);
++        if (ok && useMem)
++          ok = memStream->GetPos() == curUnpacked
++              && CheckFilesCrc(_db, verify_firstFile, verify_numFiles,
++                  memBuf, memBuf.Size());
++        else if (ok && useDiscard)
++        {
++          // the CRC of the whole folder is optional in 7z archives; it can be checked only
++          // if the whole folder was decoded. The CRCs of the files are checked in the second pass.
++          if (_db.FolderCRCs.ValidAndDefined(folderIndex)
++              && curUnpacked == _db.GetFolderUnpackSize(folderIndex))
++            ok = (discardStream->GetCRC() == _db.FolderCRCs.Vals[folderIndex]);
++        }
++        
++        if (ok)
++        {
++          // the password is right: put the checked data to the files
++          if (useMem)
++            result = WriteStream(outStream, memBuf, memBuf.Size());
++          else
++          {
++            dataAfterEnd_Error = false;
++            result = decoder.Decode(
++                EXTERNAL_CODECS_VARS
++                _inStream,
++                _db.ArcInfo.DataStartPosition,
++                _db, folderIndex,
++                &curUnpacked,
++
++                outStream,
++                lps,
++                NULL // *inStreamMainRes
++                , dataAfterEnd_Error
++                
++                Z7_7Z_DECODER_CRYPRO_VARS
++                #if !defined(Z7_ST)
++                  , true, _numThreads, _memUsage_Decompress
++                #endif
++                );
++          }
++          break;
++        }
++        
++        // the password is wrong: try the next password of the list
++        if (isEncrypted && PasswordList_GetNext(getNextPassword))
++          continue;
++        
++        if (result == S_OK) // the data was decoded, but its CRC is wrong
++          result = S_FALSE;
++        break;
++        #endif
++        
++        #ifdef Z7_NO_CRYPTO
++        break;
++        #endif
++      }
+ 
+       if (result == S_FALSE || result == E_NOTIMPL || dataAfterEnd_Error)
+       {
+@@ -424,6 +578,16 @@
+       if (result != S_OK)
+         return result;
+ 
++      #ifndef Z7_NO_CRYPTO
++      // by keklick1337 (26.06 port fix) \/
++      // An archive without encrypted headers learns the password only here, when
++      // its data folder is decoded successfully: report that the password is valid
++      // (the console prints it once per archive when -fp is used).
++      if (isEncrypted && getNextPassword)
++        RINOK(getNextPassword->CryptoPasswordValid())
++      // by keklick1337 /\~
++      #endif
++
+       RINOK(folderOutStream->FlushCorrupted(NExtract::NOperationResult::kDataError))
+       continue;
+     }
+diff -ruN a/CPP/7zip/Archive/7z/7zHandler.cpp b/CPP/7zip/Archive/7z/7zHandler.cpp
+--- a/CPP/7zip/Archive/7z/7zHandler.cpp
++++ b/CPP/7zip/Archive/7z/7zHandler.cpp
+@@ -695,8 +695,11 @@
+ 
+     #ifndef Z7_NO_CRYPTO
+     CMyComPtr<ICryptoGetTextPassword> getTextPassword;
++    CMyComPtr<ICryptoGetNextPassword> getNextPassword; // by abc321
+     if (openArchiveCallback)
+       openArchiveCallbackTemp.QueryInterface(IID_ICryptoGetTextPassword, &getTextPassword);
++    if (openArchiveCallback) // by abc321
++      openArchiveCallbackTemp.QueryInterface(IID_ICryptoGetNextPassword, &getNextPassword); // by abc321
+     #endif
+ 
+     CInArchive archive(
+@@ -714,7 +717,8 @@
+         EXTERNAL_CODECS_VARS
+         _db
+         #ifndef Z7_NO_CRYPTO
+-          , getTextPassword, _isEncrypted, _passwordIsDefined, _password
++          //, getTextPassword, _isEncrypted, _passwordIsDefined, _password
++          , getTextPassword, getNextPassword, _isEncrypted, _passwordIsDefined, _password // by abc321
+         #endif
+         );
+     RINOK(result)
+diff -ruN a/CPP/7zip/Archive/7z/7zIn.cpp b/CPP/7zip/Archive/7z/7zIn.cpp
+--- a/CPP/7zip/Archive/7z/7zIn.cpp
++++ b/CPP/7zip/Archive/7z/7zIn.cpp
+@@ -1234,6 +1234,13 @@
+     const size_t unpackSize = (size_t)unpackSize64;
+     if (unpackSize != unpackSize64)
+       ThrowUnsupported();
++
++	  // by abc321 \/
++	  bool passwordTested = false;
++	  while (!passwordTested) {
++		  passwordTested = true;
++	  // by abc321 /\~
++
+     data.Alloc(unpackSize);
+     
+     CMyComPtr2_Create<ISequentialOutStream, CBufPtrSeqOutStream> outStreamSpec;
+@@ -1261,6 +1268,26 @@
+         #endif
+       );
+     
++	// by keklick1337 (26.06 port fix) \/
++	// With a wrong password the decoder returns an error or stops before the whole
++	// folder is unpacked. The original code returned that error right here, so the
++	// "next password" branch below was never reached and -fp could not open a
++	// header-encrypted archive unless the first password of the list was correct.
++	// Only an encrypted folder can fail because of the password.
++	if (isEncrypted && getNextPassword) {
++		if (result != S_OK || (!dataAfterEnd_Error && unpackSize != outStreamSpec->GetPos())) {
++			CMyComBSTR_Wipe passwordBSTR;
++			//RINOK(getNextPassword->CryptoGetNextPassword(&passwordBSTR))
++			getNextPassword->CryptoGetNextPassword(&passwordBSTR);
++			if (passwordBSTR) {
++				password = passwordBSTR;
++				passwordTested = false;
++				continue;
++			}
++		}
++	}
++	// by keklick1337 /\~
++
+     RINOK(result)
+     
+     if (dataAfterEnd_Error)
+@@ -1269,9 +1296,37 @@
+     if (unpackSize != outStreamSpec->GetPos())
+       ThrowIncorrect();
+ 
++		// by abc321 \/
++		// isEncrypted was added by keklick1337 (26.06 port fix): a plain (unencrypted)
++		// header folder says nothing about the password, so it must not be reported as valid
++		if (getNextPassword && isEncrypted) {
++			if (folders.FolderCRCs.ValidAndDefined(i)) {
++				if (CrcCalc(data, unpackSize) != folders.FolderCRCs.Vals[i]) {
++					CMyComBSTR_Wipe passwordBSTR;
++					//RINOK(getNextPassword->CryptoGetNextPassword(&passwordBSTR))
++					getNextPassword->CryptoGetNextPassword(&passwordBSTR);
++					if (passwordBSTR) {
++						password = passwordBSTR;
++						passwordTested = false;
++					}
++				}
++				else {
++					getNextPassword->CryptoPasswordValid();
++				}
++			}
++		}
++
++		if (passwordTested)
++		// by abc321 /\~
++
+     if (folders.FolderCRCs.ValidAndDefined(i))
+       if (CrcCalc(data, unpackSize) != folders.FolderCRCs.Vals[i])
+         ThrowIncorrect();
++
++	// by abc321 \/
++	  }
++	// by abc321 /\~
++
+   }
+ 
+   if (folders.PackPositions)
+diff -ruN a/CPP/7zip/Archive/7z/7zIn.h b/CPP/7zip/Archive/7z/7zIn.h
+--- a/CPP/7zip/Archive/7z/7zIn.h
++++ b/CPP/7zip/Archive/7z/7zIn.h
+@@ -26,8 +26,12 @@
+ #define Z7_7Z_DECODER_CRYPRO_VARS_DECL
+ #define Z7_7Z_DECODER_CRYPRO_VARS
+ #else
+-#define Z7_7Z_DECODER_CRYPRO_VARS_DECL , ICryptoGetTextPassword *getTextPassword, bool &isEncrypted, bool &passwordIsDefined, UString &password
+-#define Z7_7Z_DECODER_CRYPRO_VARS , getTextPassword, isEncrypted, passwordIsDefined, password
++// by abc321 \/
++#define Z7_7Z_DECODER_CRYPRO_VARS_DECL , ICryptoGetTextPassword *getTextPassword, ICryptoGetNextPassword *getNextPassword, bool &isEncrypted, bool &passwordIsDefined, UString &password
++#define Z7_7Z_DECODER_CRYPRO_VARS , getTextPassword, getNextPassword, isEncrypted, passwordIsDefined, password
++// by abc321 /\~
++//#define Z7_7Z_DECODER_CRYPRO_VARS_DECL , ICryptoGetTextPassword *getTextPassword, bool &isEncrypted, bool &passwordIsDefined, UString &password
++//#define Z7_7Z_DECODER_CRYPRO_VARS , getTextPassword, isEncrypted, passwordIsDefined, password
+ #endif
+ 
+ struct CParsedMethods
+diff -ruN a/CPP/7zip/Archive/7z/7zUpdate.cpp b/CPP/7zip/Archive/7z/7zUpdate.cpp
+--- a/CPP/7zip/Archive/7z/7zUpdate.cpp
++++ b/CPP/7zip/Archive/7z/7zUpdate.cpp
+@@ -1777,6 +1777,7 @@
+   
+   #ifndef Z7_NO_CRYPTO
+   CMyComPtr<ICryptoGetTextPassword> getTextPassword;
++  CMyComPtr<ICryptoGetNextPassword> getNextPassword; // by abc321
+   #endif
+ 
+   DECL_EXTERNAL_CODECS_LOC_VARS_DECL
+@@ -1862,11 +1863,43 @@
+   UString Password;
+ };
+ 
++// by abc321 \/
++// not sure that this part is required
++Z7_CLASS_IMP_NOQIB_1(
++	CCryptoGetNextPassword
++	, ICryptoGetNextPassword
++)
++public:
++	UString Password;
++};
++// by abc321 /\~
++
+ Z7_COM7F_IMF(CCryptoGetTextPassword::CryptoGetTextPassword(BSTR *password))
+ {
+   return StringToBstr(Password, password);
+ }
+ 
++// by abc321 \/
++Z7_COM7F_IMF(CCryptoGetNextPassword::CryptoGetNextPassword(BSTR *password))
++{
++	// is not implemented correctly
++	return StringToBstr(Password, password);
++}
++
++Z7_COM7F_IMF(CCryptoGetNextPassword::CryptoPasswordValid())
++{
++	// is not implemented correctly
++	return S_OK;
++}
++
++// by keklick1337 \/
++Z7_COM7F_IMF(CCryptoGetNextPassword::CryptoPasswordListIsUsed(Int32 *isUsed))
++{
++	*isUsed = 0; // a password list is not used for updating
++	return S_OK;
++}
++// by keklick1337 /\~
++// by abc321 /\~
+ #endif
+ 
+ 
+@@ -2174,6 +2207,7 @@
+ 
+   CCryptoGetTextPassword *getPasswordSpec = NULL;
+   CMyComPtr<ICryptoGetTextPassword> getTextPassword;
++  CMyComPtr<ICryptoGetNextPassword> getNextPassword; // by abc321 - need impementation below
+   if (needEncryptedRepack)
+   {
+     getPasswordSpec = new CCryptoGetTextPassword;
+diff -ruN a/CPP/7zip/Archive/Rar/Rar5Handler.cpp b/CPP/7zip/Archive/Rar/Rar5Handler.cpp
+--- a/CPP/7zip/Archive/Rar/Rar5Handler.cpp
++++ b/CPP/7zip/Archive/Rar/Rar5Handler.cpp
+@@ -610,8 +610,13 @@
+     Position += addValue;
+   }
+ 
++//  HRESULT Open(IInStream *inStream, const UInt64 *searchHeaderSizeLimit, ICryptoGetTextPassword *getTextPassword,
++//      CInArcInfo &info);
++
++  // by abc321 \/
+   HRESULT Open(IInStream *inStream, const UInt64 *searchHeaderSizeLimit, ICryptoGetTextPassword *getTextPassword,
+-      CInArcInfo &info);
++	  ICryptoGetNextPassword *getNextPassword, CInArcInfo &info);
++  // by abc321 /\~
+ };
+   
+ 
+@@ -858,8 +863,12 @@
+ 
+ 
+ 
++//HRESULT CInArchive::Open(IInStream *stream, const UInt64 *searchHeaderSizeLimit, ICryptoGetTextPassword *getTextPassword,
++//    CInArcInfo &info)
++// by abc321 \/
+ HRESULT CInArchive::Open(IInStream *stream, const UInt64 *searchHeaderSizeLimit, ICryptoGetTextPassword *getTextPassword,
+-    CInArcInfo &info)
++	ICryptoGetNextPassword *getNextPassword, CInArcInfo &info)
++// by abc321 /\~
+ {
+   m_CryptoMode = false;
+   
+@@ -905,12 +914,38 @@
+     m_CryptoDecoder.Create_if_Empty();
+     RINOK(m_CryptoDecoder->SetDecoderProps(
+         Get_Buf_Data(), (unsigned)Get_Buf_RemainSize(), false, false))
++	// by abc321 \/
++	bool passwordTested = false;
++	while (!passwordTested) {
++		passwordTested = true;
++	// by abc321 /\~
++
+     RINOK(MySetPassword(getTextPassword, m_CryptoDecoder.ClsPtr()))
+     if (!m_CryptoDecoder->CalcKey_and_CheckPassword())
+     {
+-      WrongPassword = True;
+-      return S_FALSE;
+-    }
++		// by abc321 \/
++		// getNextPassword can be NULL (a callback without the password list interface) - checked by keklick1337
++		if (getTextPassword && getNextPassword) {
++			CMyComBSTR_Wipe password;
++			//RINOK(getNextPassword->CryptoGetNextPassword(&password))
++			getNextPassword->CryptoGetNextPassword(&password);
++			if (password)
++				passwordTested = false;
++		}
++		if (passwordTested) {
++		// by abc321 /\~
++		      WrongPassword = True;
++		      return S_FALSE;
++		} // by abc321
++    }
++	// by abc321 \/
++	else {
++		if (getTextPassword && getNextPassword)
++			getNextPassword->CryptoPasswordValid();
++	}
++	}
++	// by abc321 /\~
++
+     RINOK(ReadBlockHeader(h))
+   }
+ 
+@@ -1027,6 +1062,7 @@
+   CMyComPtr<ISequentialInStream> filterStream;
+   CMyComPtr2<ICompressFilter, NCrypto::NRar5::CDecoder> cryptoDecoder;
+   CMyComPtr<ICryptoGetTextPassword> getTextPassword;
++  CMyComPtr<ICryptoGetNextPassword> getNextPassword; // by abc321
+   CMyComPtr2<ISequentialOutStream, COutStreamWithHash> outStream;
+ 
+   CByteBuffer _tempBuf;
+@@ -1116,10 +1152,34 @@
+       return E_NOTIMPL;
+     }
+ 
++	// by abc321 \/
++	bool passwordTested = false;
++	while (!passwordTested) {
++		passwordTested = true;
++	// by abc321 /\~
++
+     RINOK(MySetPassword(getTextPassword, cryptoDecoder.ClsPtr()))
+       
+     if (!cryptoDecoder->CalcKey_and_CheckPassword())
+       wrongPassword = True;
++
++	// by abc321 \/
++	if (getNextPassword) {
++		if (wrongPassword) {
++			CMyComBSTR_Wipe password;
++			//RINOK(getNextPassword->CryptoGetNextPassword(&password))
++			getNextPassword->CryptoGetNextPassword(&password);
++			if (password) {
++				passwordTested = false;
++				wrongPassword = false;
++			}
++		}
++		else {
++			getNextPassword->CryptoPasswordValid();
++		}
++	}
++	}
++	// by abc321 /\~
+   }
+ 
+   return S_OK;
+@@ -2259,6 +2319,7 @@
+   {
+     openCallback->QueryInterface(IID_IArchiveOpenVolumeCallback, (void **)&openVolumeCallback);
+     openCallback->QueryInterface(IID_ICryptoGetTextPassword, (void **)&unpacker.getTextPassword);
++    openCallback->QueryInterface(IID_ICryptoGetNextPassword, (void **)&unpacker.getNextPassword); // by abc321
+   }
+   // unpacker.getTextPassword = getTextPassword;
+   
+@@ -2315,7 +2376,8 @@
+     
+     CInArcInfo arcInfo_Open;
+     {
+-      const HRESULT res = arch.Open(inStream, maxCheckStartPosition, unpacker.getTextPassword, arcInfo_Open);
++      //const HRESULT res = arch.Open(inStream, maxCheckStartPosition, unpacker.getTextPassword, arcInfo_Open);
++      const HRESULT res = arch.Open(inStream, maxCheckStartPosition, unpacker.getTextPassword, unpacker.getNextPassword, arcInfo_Open); // by abc321
+       if (arch.IsArc && arch.UnexpectedEnd)
+         _errorFlags |= kpv_ErrorFlags_UnexpectedEnd;
+       if (_arcs.IsEmpty())
+@@ -3295,6 +3357,12 @@
+       if (!unpacker.getTextPassword)
+         extractCallback->QueryInterface(IID_ICryptoGetTextPassword, (void **)&unpacker.getTextPassword);
+ 
++	// by abc321 \/
++    if (item->IsEncrypted())
++      if (!unpacker.getNextPassword)
++        extractCallback->QueryInterface(IID_ICryptoGetNextPassword, (void **)&unpacker.getNextPassword);
++	// by abc321 /\~
++
+     bool wrongPassword;
+     HRESULT result = unpacker.Create(EXTERNAL_CODECS_VARS *item, isSolid, wrongPassword);
+ 
+diff -ruN a/CPP/7zip/Archive/Rar/RarHandler.cpp b/CPP/7zip/Archive/Rar/RarHandler.cpp
+--- a/CPP/7zip/Archive/Rar/RarHandler.cpp
++++ b/CPP/7zip/Archive/Rar/RarHandler.cpp
+@@ -22,6 +22,9 @@
+ #include "../../Common/ProgressUtils.h"
+ #include "../../Common/RegisterArc.h"
+ #include "../../Common/StreamUtils.h"
++// by keklick1337
++#include "../../Common/PasswordList.h"
++#include "../../Common/StreamObjects.h"
+ 
+ #include "../../Compress/CopyCoder.h"
+ 
+@@ -185,8 +188,12 @@
+   bool HeaderErrorWarning;
+ 
+   HRESULT Open(IInStream *inStream, const UInt64 *searchHeaderSizeLimit);
++  // by abc321 \/
++  //HRESULT GetNextItem(CItem &item, ICryptoGetTextPassword *getTextPassword,
++  //    bool &filled, EErrorType &error);
+   HRESULT GetNextItem(CItem &item, ICryptoGetTextPassword *getTextPassword,
+-      bool &filled, EErrorType &error);
++	  ICryptoGetNextPassword *getNextPassword,  bool &filled, EErrorType &error);
++  // by abc321 /\~
+ };
+   
+ static bool CheckHeaderCrc(const Byte *header, size_t headerSize)
+@@ -514,7 +521,10 @@
+   return true;
+ }
+ 
+-HRESULT CInArchive::GetNextItem(CItem &item, ICryptoGetTextPassword *getTextPassword, bool &filled, EErrorType &error)
++// by abc321 \/
++//HRESULT CInArchive::GetNextItem(CItem &item, ICryptoGetTextPassword *getTextPassword, bool &filled, EErrorType &error)
++HRESULT CInArchive::GetNextItem(CItem &item, ICryptoGetTextPassword *getTextPassword, ICryptoGetNextPassword *getNextPassword, bool &filled, EErrorType &error)
++// by abc321 /\~
+ {
+   filled = false;
+   error = k_ErrorType_OK;
+@@ -522,6 +532,15 @@
+   {
+     RINOK(InStream_SeekSet(m_Stream, m_Position))
+     ArcInfo.EndPos = m_Position;
++
++	// by abc321 \/
++	size_t processed = 7;
++	bool passwordTested = false;
++	UInt64 streamPosition = m_Position;
++	while (!passwordTested) {
++		passwordTested = true;
++		// by abc321 /\~
++
+     if (!m_CryptoMode && (ArcInfo.Flags &
+         NHeader::NArchive::kBlockHeadersAreEncrypted) != 0)
+     {
+@@ -584,7 +603,8 @@
+     }
+ 
+     m_FileHeaderData.AllocAtLeast(7);
+-    size_t processed = 7;
++    //size_t processed = 7; // by abc321
++		processed = 7; // by abc321
+     RINOK(ReadBytesSpec((Byte *)m_FileHeaderData, &processed))
+     if (processed != 7)
+     {
+@@ -607,6 +627,25 @@
+       // ThrowExceptionWithCode(CInArchiveException::kIncorrectArchive);
+     }
+ 
++		// by abc321 \/
++		if (m_CryptoMode && getNextPassword)
++			if (m_BlockHeader.Type < NHeader::NBlockType::kFileHeader ||
++				m_BlockHeader.Type > NHeader::NBlockType::kEndOfArchive) {
++
++				CMyComBSTR_Wipe password;
++				//RINOK(getNextPassword->CryptoGetNextPassword(&password))
++				getNextPassword->CryptoGetNextPassword(&password);
++
++				if (password) {
++					RINOK(InStream_SeekSet(m_Stream, streamPosition))
++					m_Position = streamPosition;
++					passwordTested = false;
++					m_CryptoMode = false;
++				}
++			}
++		if (passwordTested) {
++		// by abc321 /\~
++
+     if (m_BlockHeader.Type < NHeader::NBlockType::kFileHeader ||
+         m_BlockHeader.Type > NHeader::NBlockType::kEndOfArchive)
+     {
+@@ -616,6 +655,15 @@
+       return S_OK;
+     }
+ 
++    // by keklick1337: the encrypted header was decoded with the current password - it is valid
++    if (m_CryptoMode && getNextPassword)
++      RINOK(getNextPassword->CryptoPasswordValid())
++
++		// by abc321 \/
++		}
++	}
++	// by abc321 /\~
++
+     if (m_BlockHeader.Type == NHeader::NBlockType::kEndOfArchive)
+     {
+       bool footerError = false;
+@@ -693,6 +741,12 @@
+       m_Position += processed;
+       FinishCryptoBlock();
+       ArcInfo.EndPos = m_Position;
++
++	  // by abc321 \/
++	  // code was commented due to CryptoPasswordValid is called in the code below
++	  //if (getNextPassword)
++		  //RINOK(getNextPassword->CryptoPasswordValid())
++	  // by abc321 /\~
+       return S_OK;
+     }
+ 
+@@ -1064,6 +1118,7 @@
+   {
+     CMyComPtr<IArchiveOpenVolumeCallback> openVolumeCallback;
+     CMyComPtr<ICryptoGetTextPassword> getTextPassword;
++    CMyComPtr<ICryptoGetNextPassword> getNextPassword; // by abc321
+     
+     CVolumeName seqName;
+ 
+@@ -1074,6 +1129,7 @@
+     {
+       openCallback->QueryInterface(IID_IArchiveOpenVolumeCallback, (void **)&openVolumeCallback);
+       openCallback->QueryInterface(IID_ICryptoGetTextPassword, (void **)&getTextPassword);
++      openCallback->QueryInterface(IID_ICryptoGetNextPassword, (void **)&getNextPassword); // by abc321
+     }
+ 
+     bool nextVol_is_Required = false;
+@@ -1151,7 +1207,8 @@
+         // bool decryptionError;
+         // AString errorMessageLoc;
+         bool filled;
+-        HRESULT result = archive.GetNextItem(item, getTextPassword, filled, error);
++        //HRESULT result = archive.GetNextItem(item, getTextPassword, filled, error); // by abc321
++        HRESULT result = archive.GetNextItem(item, getTextPassword, getNextPassword, filled, error); // by abc321
+         
+         if (error != k_ErrorType_OK)
+         {
+@@ -1405,6 +1462,7 @@
+ {
+   COM_TRY_BEGIN
+   CMyComPtr<ICryptoGetTextPassword> getTextPassword;
++  CMyComPtr<ICryptoGetNextPassword> getNextPassword; // by abc321
+   UInt64 // censoredTotalUnPacked = 0,
+         // censoredTotalPacked = 0,
+         importantTotalUnPacked = 0;
+@@ -1559,10 +1617,54 @@
+ 
+     COutStreamWithCRC *outStreamSpec = new COutStreamWithCRC;
+     CMyComPtr<ISequentialOutStream> outStream(outStreamSpec);
+-    outStreamSpec->SetStream(realOutStream);
++    // by keklick1337 \/
++    // The password list (-fp). The RAR 3.x encryption has no check value: a wrong password
++    // is detected only by the CRC of the decoded data. If the list is used, the file is decoded
++    // into memory first and the CRC is checked there. Only data that passed the check is
++    // written to the output file, otherwise the next password of the list is tried.
++    bool verifyPassword = false;
++    bool canRetryPassword = false; // the decoder of a solid group can be reset only at the group start
++    bool useMem = false;
++    CByteBuffer memBuf;
++    CMyComPtr2_Create<ISequentialOutStream, CBufPtrSeqOutStream> memStream;
++    if (item.IsEncrypted())
++    {
++      if (!getNextPassword)
++        extractCallback->QueryInterface(IID_ICryptoGetNextPassword, (void **)&getNextPassword);
++      canRetryPassword = (getNextPassword && solidStart);
++      verifyPassword = canRetryPassword && PasswordList_IsUsed(getNextPassword);
++      if (verifyPassword && outSize != (UInt64)(Int64)-1 && outSize <= kPasswordList_VerifyInMem_MaxSize)
++      {
++        try
++        {
++          memBuf.Alloc((size_t)outSize);
++          useMem = true;
++        }
++        catch (...)
++        {
++          memBuf.Alloc(0);
++          useMem = false;
++        }
++      }
++      if (verifyPassword && !useMem)
++        verifyPassword = false; // too big to be checked in memory
++      if (useMem)
++        memStream->Init(memBuf, memBuf.Size());
++    }
++    // by keklick1337 /\~
++
++    outStreamSpec->SetStream(verifyPassword ? memStream.Interface() : realOutStream.Interface());
+     outStreamSpec->Init();
+-    realOutStream.Release();
++    if (!verifyPassword)
++      realOutStream.Release();
+     
++	  // abc321 code \/
++	  HRESULT result = S_FALSE;
++	  bool passwordTested = false;
++	  while (!passwordTested) {
++		  passwordTested = true;
++	  // abc321 code /\~
++
+     volsInStream.Create_if_Empty();
+     volsInStream->Init(&_arcs, &_items, refItem);
+ 
+@@ -1735,11 +1837,48 @@
+         continue;
+     }
+     
+-    HRESULT result = commonCoder->Code(inStream, outStream, &packSize, &outSize, lps);
++    //HRESULT result = commonCoder->Code(inStream, outStream, &packSize, &outSize, lps);// commented by abc321
++    result = commonCoder->Code(inStream, outStream, &packSize, &outSize, lps); // by abc321
+     
+     if (item.IsEncrypted())
+       filterStreamSpec->ReleaseInStream();
+     
++	  // abc321 code \/ (reworked by keklick1337: the CRC of the decoded data is checked too)
++	  if (item.IsEncrypted()) {
++		  if (!getNextPassword)
++			  extractCallback->QueryInterface(IID_ICryptoGetNextPassword, (void **)&getNextPassword);
++
++		  bool passwordIsOK = (result == S_OK);
++		  if (passwordIsOK && verifyPassword)
++			  passwordIsOK = memStream->GetPos() == outSize
++				  && volsInStream->CrcIsOK
++				  && outStreamSpec->GetCRC() == lastItem.FileCRC;
++
++		  if (passwordIsOK) {
++			  if (verifyPassword) {
++				  // put the checked data to the output file
++				  outStreamSpec->SetStream(realOutStream);
++				  outStreamSpec->Init();
++				  result = WriteStream(outStream, memBuf, memBuf.Size());
++				  realOutStream.Release();
++				  if (result != S_OK)
++					  return result;
++			  }
++			  if (getNextPassword) {
++				  RINOK(getNextPassword->CryptoPasswordValid())
++			  }
++		  } else {
++			  // the password is wrong (or the data is damaged): try the next password of the list
++			  if (canRetryPassword && PasswordList_GetNext(getNextPassword))
++				  passwordTested = false;
++			  else if (verifyPassword && result == S_OK)
++				  result = S_FALSE; // the data was decoded, but its CRC is wrong
++		  }
++	  }
++
++	  }
++	  // abc321 code /\~
++
+     if (outSize == (UInt64)(Int64)-1)
+       currentUnPackSize = outStreamSpec->GetSize();
+ 
+diff -ruN a/CPP/7zip/Archive/Zip/ZipHandler.cpp b/CPP/7zip/Archive/Zip/ZipHandler.cpp
+--- a/CPP/7zip/Archive/Zip/ZipHandler.cpp
++++ b/CPP/7zip/Archive/Zip/ZipHandler.cpp
+@@ -16,6 +16,8 @@
+ #include "../../Common/ProgressUtils.h"
+ #include "../../Common/StreamObjects.h"
+ #include "../../Common/StreamUtils.h"
++// by keklick1337
++#include "../../Common/PasswordList.h"
+ 
+ #include "../../Compress/CopyCoder.h"
+ #ifndef Z7_ZIP_LZFSE_DISABLE
+@@ -861,9 +863,23 @@
+ 
+   CMyComPtr2<ISequentialInStream, CFilterCoder> filterStream;
+   CMyComPtr<ICryptoGetTextPassword> getTextPassword;
++  CMyComPtr<ICryptoGetNextPassword> getNextPassword; // by abc321
+   CObjectVector<CMethodItem> methodItems;
+ 
+   CLzmaDecoder *lzmaDecoderSpec;
++
++  // by keklick1337: decodes the item with the current password (see Decode())
++  HRESULT DecodeItem(
++    DECL_EXTERNAL_CODECS_LOC_VARS
++    CInArchive &archive, const CItemEx &item,
++    ISequentialOutStream *realOutStream,
++    IArchiveExtractCallback *extractCallback,
++    ICompressProgressInfo *compressProgress,
++    #ifndef Z7_ST
++    UInt32 numThreads, UInt64 memUsage,
++    #endif
++    Int32 &res);
++
+ public:
+   CZipDecoder():
+       lzmaDecoderSpec(NULL)
+@@ -967,9 +983,17 @@
+   return result;
+ }
+ 
++// by abc321 - coppied from MyCom.h
++/*
++inline HRESULT StringToBstr(LPCOLESTR src, BSTR *bstr)
++{
++	*bstr = ::SysAllocString(src);
++	return (*bstr) ? S_OK : E_OUTOFMEMORY;
++}
++*/
++// by abc321
+ 
+-
+-HRESULT CZipDecoder::Decode(
++HRESULT CZipDecoder::DecodeItem(
+     DECL_EXTERNAL_CODECS_LOC_VARS
+     CInArchive &archive, const CItemEx &item,
+     ISequentialOutStream *realOutStream,
+@@ -1252,8 +1276,51 @@
+ 
+   {
+     HRESULT result = S_OK;
++
++	  // abc321 code \/
++	  /*
++	  if (true) {
++		  CMyComPtr<ICryptoSetPassword> cryptoSetPassword;
++		  RINOK(cryptoFilter.QueryInterface(IID_ICryptoSetPassword, &cryptoSetPassword))
++			  if (!cryptoSetPassword)
++				  return E_FAIL;
++		  CMyComBSTR_Wipe password;
++		  AString_Wipe charPassword;
++		  UString Password = L"1234";
++		  StringToBstr((LPCOLESTR)Password, &password);
++
++		  if (password) {
++			  UnicodeStringToMultiByte2(charPassword, (LPCOLESTR)password, CP_ACP);
++			  result =
++				  cryptoSetPassword->CryptoSetPassword(
++				  (const Byte *)(const char *)charPassword, charPassword.Len());
++			  if (result != S_OK)
++			  {
++				  res = NExtract::NOperationResult::kWrongPassword;
++				  return S_OK;
++			  }
++		  }
++		  else
++		  {
++			  res = NExtract::NOperationResult::kWrongPassword;
++			  return S_OK;
++		  }
++	  }
++	  */
++	  bool passwordTested = false;
++	  CMyComBSTR_Wipe password;
++	  while (!passwordTested) {
++		  passwordTested = true;
++		  password.Wipe_and_Free();
++		  // abc321 code /\~
++
+     if (item.IsEncrypted())
+     {
++			  // abc321 code \/
++			  if (!getNextPassword)
++				  extractCallback->QueryInterface(IID_ICryptoGetNextPassword, (void **)&getNextPassword);
++			  // abc321 code /\~
++
+       if (!filterStream.IsDefined())
+         filterStream.SetFromCls(new CFilterCoder(false));
+      
+@@ -1267,8 +1334,23 @@
+         {
+           if (!_wzAesDecoder->Init_and_CheckPassword())
+           {
++						  // abc321 code \/
++						  if (getNextPassword)
++						  {
++							  //RINOK(getNextPassword->CryptoGetNextPassword(&password))
++							  if (getNextPassword->CryptoGetNextPassword(&password) == S_OK) {
++								  if (password && (&password != NULL) && (wcslen(&password[0]) > 0))
++									  passwordTested = false;
++							  }
++						  }
++						  if (passwordTested) {
++							  // abc321 code /\~
++
+             res = NExtract::NOperationResult::kWrongPassword;
+             return S_OK;
++							  // abc321 code \/
++						  }
++						  // abc321 code /\~
+           }
+         }
+       }
+@@ -1282,8 +1364,25 @@
+           result = _pkAesDecoder->Init_and_CheckPassword(passwOK);
+           if (result == S_OK && !passwOK)
+           {
++						  // abc321 code \/
++						  // this part of code has not been tested yet
++						  if (getNextPassword)
++						  {
++							  //RINOK(getNextPassword->CryptoGetNextPassword(&password))
++							  if (getNextPassword->CryptoGetNextPassword(&password) == S_OK) {
++								  if (password && (&password != NULL) && (wcslen(&password[0]) > 0))
++									  passwordTested = false;
++							  }
++						  }
++						  if (passwordTested) {
++							  // abc321 code /\~
++
+             res = NExtract::NOperationResult::kWrongPassword;
+             return S_OK;
++						  // abc321 code \/
++						  }
++						  // abc321 code /\~
++
+           }
+         }
+       }
+@@ -1306,6 +1405,20 @@
+           Byte v1 = _zipCryptoDecoder->_header[NCrypto::NZip::kHeaderSize - 1];
+           Byte v2 = (Byte)(item.HasDescriptor() ? (item.Time >> 8) : (item.Crc >> 24));
+ 
++					  // abc321 code \/
++					  if (v1 != v2) {
++						  if (getNextPassword)
++						  {
++							  //RINOK(getNextPassword->CryptoGetNextPassword(&password))
++							  if (getNextPassword->CryptoGetNextPassword(&password) == S_OK) {
++								  if (password && (&password != NULL) && (wcslen(&password[0]) > 0))
++									  passwordTested = false;
++							  }
++						  }
++					  }
++					  if (passwordTested)
++						  // abc321 code /\~
++
+           if (v1 != v2)
+           {
+             res = NExtract::NOperationResult::kWrongPassword;
+@@ -1315,6 +1428,91 @@
+       }
+     }
+ 
++		  // abc321 code \/
++
++		  if (!passwordTested) {
++			  AString_Wipe charPassword;
++			  // abc321 - below is duplicated part of code from the above, need to set position of inStream to the beginning
++			  {
++				  UInt64 packSize = item.PackSize;
++				  if (wzAesMode)
++				  {
++					  if (packSize < NCrypto::NWzAes::kMacSize)
++						  return S_OK;
++					  packSize -= NCrypto::NWzAes::kMacSize;
++				  }
++				  RINOK(archive.GetItemStream(item, true, packStream))
++					  if (!packStream)
++					  {
++						  res = NExtract::NOperationResult::kUnavailable;
++						  return S_OK;
++					  }
++				  inStream->SetStream(packStream);
++				  inStream->Init(packSize);
++			  }
++
++			  // abc321 - below is duplicated part of code from the above, though some modifications present
++			  CMyComPtr<ICryptoSetPassword> cryptoSetPassword;
++			  RINOK(cryptoFilter.QueryInterface(IID_ICryptoSetPassword, &cryptoSetPassword))
++				  if (!cryptoSetPassword)
++					  return E_FAIL;
++
++			  //if (!getTextPassword)
++			  //extractCallback->QueryInterface(IID_ICryptoGetTextPassword, (void **)&getTextPassword);
++
++			  //extractCallback->QueryInterface(IID_ICryptoGetTextPassword, (void **)&getTextPassword); // by abc321
++
++			  if (password && (&password != NULL) && (wcslen(&password[0]) > 0))
++			  {
++#if 0 && defined(_WIN32)
++				  // do we need UTF-8 passwords here ?
++				  if (item.GetHostOS() == NFileHeader::NHostOS::kUnix // 24.05
++																	  // || item.IsUtf8() // 22.00
++					  )
++				  {
++					  // throw 1;
++					  ConvertUnicodeToUTF8((LPCOLESTR)password, charPassword);
++				  }
++				  else
++#endif
++				  {
++					  UnicodeStringToMultiByte2(charPassword, (LPCOLESTR)password, CP_ACP);
++				  }
++				  /*
++				  if (wzAesMode || pkAesMode)
++				  {
++				  }
++				  else
++				  {
++				  // PASSWORD encoding for ZipCrypto:
++				  // pkzip25 / WinZip / Windows probably use ANSI
++				  // 7-Zip <  4.43 creates ZIP archives with OEM encoding in password
++				  // 7-Zip >= 4.43 creates ZIP archives only with ASCII characters in password
++				  // 7-Zip <  17.00 uses CP_OEMCP for password decoding
++				  // 7-Zip >= 17.00 uses CP_ACP   for password decoding
++				  }
++				  */
++			  }
++			  //HRESULT
++			  result =
++				  cryptoSetPassword->CryptoSetPassword(
++				  (const Byte *)(const char *)charPassword, charPassword.Len());
++			  if ((result == E_INVALIDARG) && (charPassword.Len() > 1) && !passwordTested) // abc321 on 20250619
++				  result = S_OK; // abc321
++			  if (result != S_OK)
++			  {
++				  res = NExtract::NOperationResult::kWrongPassword;
++				  return S_OK;
++			  }
++
++		  }
++
++
++	  }
++
++	  // by keklick1337: CryptoPasswordValid() is called from Decode() after the CRC check
++	  // abc321 code /\~
++
+     if (result == S_OK)
+     {
+       CMyComPtr<ICompressSetFinishMode> setFinishMode;
+@@ -1558,6 +1756,66 @@
+ }
+ 
+ 
++// by keklick1337
++// The password list (-fp). The check bytes of the Zip encryption are only one byte
++// (ZipCrypto) or two bytes (AES), so a wrong password passes that check sometimes and
++// the item is then decoded to garbage. If the list is used, an encrypted item is first
++// decoded into a stream that discards the data. Only if the CRC (and, for AES, the
++// authentication value) is correct, the item is decoded again into the output stream.
++// Otherwise the next password of the list is tried, and nothing is written to the files.
++HRESULT CZipDecoder::Decode(
++    DECL_EXTERNAL_CODECS_LOC_VARS
++    CInArchive &archive, const CItemEx &item,
++    ISequentialOutStream *realOutStream,
++    IArchiveExtractCallback *extractCallback,
++    ICompressProgressInfo *compressProgress,
++    #ifndef Z7_ST
++    UInt32 numThreads, UInt64 memUsage,
++    #endif
++    Int32 &res)
++{
++  #ifndef Z7_NO_CRYPTO
++  if (item.IsEncrypted())
++  {
++    if (!getNextPassword)
++      extractCallback->QueryInterface(IID_ICryptoGetNextPassword, (void **)&getNextPassword);
++    if (PasswordList_IsUsed(getNextPassword))
++    {
++      for (;;)
++      {
++        const HRESULT hres = DecodeItem(EXTERNAL_CODECS_VARS
++            archive, item, NULL, extractCallback, compressProgress,
++            #ifndef Z7_ST
++            numThreads, memUsage,
++            #endif
++            res);
++        RINOK(hres)
++        const bool isPasswordError =
++            res == NExtract::NOperationResult::kWrongPassword ||
++            res == NExtract::NOperationResult::kCRCError ||
++            res == NExtract::NOperationResult::kDataError;
++        if (!isPasswordError)
++          break;
++        if (!PasswordList_GetNext(getNextPassword))
++          return S_OK; // the list is finished: the error is reported as usual
++      }
++      if (res == NExtract::NOperationResult::kOK)
++        RINOK(getNextPassword->CryptoPasswordValid())
++      if (!realOutStream) // the test mode: the checked data is not written anywhere
++        return S_OK;
++    }
++  }
++  #endif
++  
++  return DecodeItem(EXTERNAL_CODECS_VARS
++      archive, item, realOutStream, extractCallback, compressProgress,
++      #ifndef Z7_ST
++      numThreads, memUsage,
++      #endif
++      res);
++}
++// by keklick1337 /\~
++
+ Z7_COM7F_IMF(CHandler::Extract(const UInt32 *indices, UInt32 numItems,
+     Int32 testMode, IArchiveExtractCallback *extractCallback))
+ {
+diff -ruN a/CPP/7zip/Common/PasswordList.h b/CPP/7zip/Common/PasswordList.h
+--- a/CPP/7zip/Common/PasswordList.h
++++ b/CPP/7zip/Common/PasswordList.h
+@@ -0,0 +1,42 @@
++// PasswordList.h
++// 7zip-extended: helpers for the -fp{File} password list
++// by keklick1337
++
++#ifndef ZIP7_INC_PASSWORD_LIST_H
++#define ZIP7_INC_PASSWORD_LIST_H
++
++#include "../../Common/MyCom.h"
++#include "../IPassword.h"
++
++// Returns true, if the callback goes through a password list (-fp switch).
++// In that case the archive handlers decode encrypted data into a temporary
++// stream first and check the CRC before anything is written to the output files,
++// so that a wrong password never produces files or error messages.
++inline bool PasswordList_IsUsed(ICryptoGetNextPassword *getNextPassword)
++{
++  if (!getNextPassword)
++    return false;
++  Int32 isUsed = 0;
++  if (getNextPassword->CryptoPasswordListIsUsed(&isUsed) != S_OK)
++    isUsed = 0;
++  return (isUsed != 0);
++}
++
++// Asks for the next password of the list.
++// Returns false, if there is no next password (the list is finished).
++inline bool PasswordList_GetNext(ICryptoGetNextPassword *getNextPassword)
++{
++  if (!getNextPassword)
++    return false;
++  CMyComBSTR_Wipe password;
++  if (getNextPassword->CryptoGetNextPassword(&password) != S_OK)
++    return false;
++  return (password && *password != 0);
++}
++
++// Data up to this size is decoded into memory for the password check,
++// bigger data is decoded twice (first time into a stream that discards everything).
++const UInt64 kPasswordList_VerifyInMem_MaxSize =
++    (sizeof(size_t) < 8) ? ((UInt64)1 << 28) : ((UInt64)1 << 30);
++
++#endif
+diff -ruN a/CPP/7zip/IPassword.h b/CPP/7zip/IPassword.h
+--- a/CPP/7zip/IPassword.h
++++ b/CPP/7zip/IPassword.h
+@@ -50,5 +50,16 @@
+   x(CryptoGetTextPassword2(Int32 *passwordIsDefined, BSTR *password))
+ Z7_IFACE_CONSTR_PASSWORD(ICryptoGetTextPassword2, 0x11)
+ 
++// by abc321 \/
++#define Z7_IFACEM_ICryptoGetNextPassword(x) \
++  x(CryptoGetNextPassword(BSTR *password)) \
++  x(CryptoPasswordValid()) \
++  /* by keklick1337: (*isUsed != 0) if the caller is going through a password list (-fp),   */ \
++  /* so the archive handler can decode into a temporary stream first and check the CRC     */ \
++  /* before any data is written to the output files                                        */ \
++  x(CryptoPasswordListIsUsed(Int32 *isUsed))
++Z7_IFACE_CONSTR_PASSWORD(ICryptoGetNextPassword, 0x12)
++// by abc321 /\~
++
+ Z7_PURE_INTERFACES_END
+ #endif
+diff -ruN a/CPP/7zip/UI/Common/ArchiveCommandLine.cpp b/CPP/7zip/UI/Common/ArchiveCommandLine.cpp
+--- a/CPP/7zip/UI/Common/ArchiveCommandLine.cpp
++++ b/CPP/7zip/UI/Common/ArchiveCommandLine.cpp
+@@ -211,6 +211,7 @@
+ 
+   #ifndef Z7_NO_CRYPTO
+   , kPassword
++  , kPasswordFile // by abc321
+   #endif
+ };
+ 
+@@ -363,6 +364,7 @@
+ 
+   #ifndef Z7_NO_CRYPTO
+   , { "p", SWFRM_STRING }
++  , { "fp", SWFRM_STRING } // by abc321
+   #endif
+ };
+ 
+@@ -1566,6 +1568,11 @@
+   options.PasswordEnabled = parser[NKey::kPassword].ThereIs;
+   if (options.PasswordEnabled)
+     options.Password = parser[NKey::kPassword].PostStrings[0];
++  // by abc321 \/
++  options.PasswordFileEnabled = parser[NKey::kPasswordFile].ThereIs;
++  if (options.PasswordFileEnabled)
++	  options.PasswordFile = parser[NKey::kPasswordFile].PostStrings[0];
++  // by abc321 /\~
+   #endif
+ 
+   options.ShowDialog = parser[NKey::kShowDialog].ThereIs;
+diff -ruN a/CPP/7zip/UI/Common/ArchiveCommandLine.h b/CPP/7zip/UI/Common/ArchiveCommandLine.h
+--- a/CPP/7zip/UI/Common/ArchiveCommandLine.h
++++ b/CPP/7zip/UI/Common/ArchiveCommandLine.h
+@@ -89,6 +89,8 @@
+   #ifndef Z7_NO_CRYPTO
+   bool PasswordEnabled;
+   UString Password;
++  bool PasswordFileEnabled; // by abc321
++  UString PasswordFile; // by abc321
+   #endif
+ 
+   UStringVector HashMethods;
+diff -ruN a/CPP/7zip/UI/Common/ArchiveExtractCallback.cpp b/CPP/7zip/UI/Common/ArchiveExtractCallback.cpp
+--- a/CPP/7zip/UI/Common/ArchiveExtractCallback.cpp
++++ b/CPP/7zip/UI/Common/ArchiveExtractCallback.cpp
+@@ -2934,6 +2934,47 @@
+   COM_TRY_END
+ }
+ 
++// by abc321 \/
++Z7_COM7F_IMF(CArchiveExtractCallback::CryptoGetNextPassword(BSTR *password))
++{
++	COM_TRY_BEGIN
++	if (!_cryptoGetNextPassword)
++	{
++		RINOK(_extractCallback2.QueryInterface(IID_ICryptoGetNextPassword,
++			&_cryptoGetNextPassword))
++	}
++	return _cryptoGetNextPassword->CryptoGetNextPassword(password);
++	COM_TRY_END
++}
++
++Z7_COM7F_IMF(CArchiveExtractCallback::CryptoPasswordValid())
++{
++	COM_TRY_BEGIN
++	if (!_cryptoGetNextPassword)
++	{
++		RINOK(_extractCallback2.QueryInterface(IID_ICryptoGetNextPassword,
++			&_cryptoGetNextPassword))
++	}
++	return _cryptoGetNextPassword->CryptoPasswordValid();
++	COM_TRY_END
++}
++
++// by keklick1337 \/
++Z7_COM7F_IMF(CArchiveExtractCallback::CryptoPasswordListIsUsed(Int32 *isUsed))
++{
++	COM_TRY_BEGIN
++	*isUsed = 0;
++	if (!_cryptoGetNextPassword)
++	{
++		RINOK(_extractCallback2.QueryInterface(IID_ICryptoGetNextPassword,
++			&_cryptoGetNextPassword))
++	}
++	return _cryptoGetNextPassword->CryptoPasswordListIsUsed(isUsed);
++	COM_TRY_END
++}
++// by keklick1337 /\~
++// by abc321 /\~
++
+ 
+ #ifndef Z7_SFX
+ 
+diff -ruN a/CPP/7zip/UI/Common/ArchiveExtractCallback.h b/CPP/7zip/UI/Common/ArchiveExtractCallback.h
+--- a/CPP/7zip/UI/Common/ArchiveExtractCallback.h
++++ b/CPP/7zip/UI/Common/ArchiveExtractCallback.h
+@@ -323,6 +323,7 @@
+   public IArchiveExtractCallback,
+   public IArchiveExtractCallbackMessage2,
+   public ICryptoGetTextPassword,
++  public ICryptoGetNextPassword, // by abc321
+   public ICompressProgressInfo,
+ #ifndef Z7_SFX
+   public IArchiveUpdateCallbackFile,
+@@ -334,6 +335,7 @@
+   /* IArchiveExtractCallback, */
+   Z7_COM_QI_BEGIN2(IArchiveExtractCallbackMessage2)
+   Z7_COM_QI_ENTRY(ICryptoGetTextPassword)
++  Z7_COM_QI_ENTRY(ICryptoGetNextPassword) // by abc321
+   Z7_COM_QI_ENTRY(ICompressProgressInfo)
+ #ifndef Z7_SFX
+   Z7_COM_QI_ENTRY(IArchiveUpdateCallbackFile)
+@@ -347,6 +349,7 @@
+   Z7_IFACE_COM7_IMP(IArchiveExtractCallback)
+   Z7_IFACE_COM7_IMP(IArchiveExtractCallbackMessage2)
+   Z7_IFACE_COM7_IMP(ICryptoGetTextPassword)
++  Z7_IFACE_COM7_IMP(ICryptoGetNextPassword) // by abc321
+   Z7_IFACE_COM7_IMP(ICompressProgressInfo)
+ #ifndef Z7_SFX
+   Z7_IFACE_COM7_IMP(IArchiveUpdateCallbackFile)
+@@ -401,6 +404,7 @@
+   // CMyComPtr<IArchiveExtractCallbackMessage2> _callbackMessage;
+   CMyComPtr<IFolderArchiveExtractCallback2> _folderArchiveExtractCallback2;
+   CMyComPtr<ICryptoGetTextPassword> _cryptoGetTextPassword;
++  CMyComPtr<ICryptoGetNextPassword> _cryptoGetNextPassword; // by abc321
+ 
+   FString _dirPathPrefix;
+ public:
+diff -ruN a/CPP/7zip/UI/Common/ArchiveOpenCallback.cpp b/CPP/7zip/UI/Common/ArchiveOpenCallback.cpp
+--- a/CPP/7zip/UI/Common/ArchiveOpenCallback.cpp
++++ b/CPP/7zip/UI/Common/ArchiveOpenCallback.cpp
+@@ -384,6 +384,63 @@
+   return Callback->Open_CryptoGetTextPassword(password);
+   COM_TRY_END
+ }
++
++// by abc321 \/
++Z7_COM7F_IMF(COpenCallbackImp::CryptoGetNextPassword(BSTR *password))
++{
++	COM_TRY_BEGIN
++		if (ReOpenCallback)
++		{
++			Z7_DECL_CMyComPtr_QI_FROM(
++				ICryptoGetNextPassword,
++				getNextPassword, ReOpenCallback)
++				if (getNextPassword)
++					return getNextPassword->CryptoGetNextPassword(password);
++		}
++	if (!Callback)
++		return E_NOTIMPL;
++	PasswordWasAsked = true;
++	return Callback->Open_CryptoGetNextPassword(password);
++	COM_TRY_END
++}
++
++Z7_COM7F_IMF(COpenCallbackImp::CryptoPasswordValid())
++{
++	COM_TRY_BEGIN
++		if (ReOpenCallback)
++		{
++			Z7_DECL_CMyComPtr_QI_FROM(
++				ICryptoGetNextPassword,
++				getNextPassword, ReOpenCallback)
++				if (getNextPassword)
++					return getNextPassword->CryptoPasswordValid();
++		}
++	if (!Callback)
++		return E_NOTIMPL;
++	return Callback->Print_CryptoPasswordValid();
++	COM_TRY_END
++}
++// by abc321 /\~
++
++// by keklick1337 \/
++Z7_COM7F_IMF(COpenCallbackImp::CryptoPasswordListIsUsed(Int32 *isUsed))
++{
++	COM_TRY_BEGIN
++	*isUsed = 0;
++	if (ReOpenCallback)
++	{
++		Z7_DECL_CMyComPtr_QI_FROM(
++			ICryptoGetNextPassword,
++			getNextPassword, ReOpenCallback)
++			if (getNextPassword)
++				return getNextPassword->CryptoPasswordListIsUsed(isUsed);
++	}
++	if (!Callback)
++		return E_NOTIMPL;
++	return Callback->Open_CryptoPasswordListIsUsed(isUsed);
++	COM_TRY_END
++}
++// by keklick1337 /\~
+ #endif
+ 
+ // IProgress
+diff -ruN a/CPP/7zip/UI/Common/ArchiveOpenCallback.h b/CPP/7zip/UI/Common/ArchiveOpenCallback.h
+--- a/CPP/7zip/UI/Common/ArchiveOpenCallback.h
++++ b/CPP/7zip/UI/Common/ArchiveOpenCallback.h
+@@ -24,6 +24,9 @@
+ 
+ #define Z7_IFACEM_IOpenCallbackUI_Crypto(x) \
+   virtual HRESULT Open_CryptoGetTextPassword(BSTR *password) x \
++  virtual HRESULT Open_CryptoGetNextPassword(BSTR *password) x /* by abc321*/ \
++  virtual HRESULT Print_CryptoPasswordValid() x /* by abc321*/ \
++  virtual HRESULT Open_CryptoPasswordListIsUsed(Int32 *isUsed) x /* by keklick1337*/ \
+   /* virtual HRESULT Open_GetPasswordIfAny(bool &passwordIsDefined, UString &password) x */ \
+   /* virtual bool Open_WasPasswordAsked() x */ \
+   /* virtual void Open_Clear_PasswordWasAsked_Flag() x */  \
+@@ -100,6 +103,7 @@
+   public IArchiveOpenSetSubArchiveName,
+  #ifndef Z7_NO_CRYPTO
+   public ICryptoGetTextPassword,
++  public ICryptoGetNextPassword, // by abc321
+  #endif
+   public IProgress, // IProgress is used for 7zFM
+   public CMyUnknownImp
+@@ -109,6 +113,7 @@
+   Z7_COM_QI_ENTRY(IArchiveOpenSetSubArchiveName)
+  #ifndef Z7_NO_CRYPTO
+   Z7_COM_QI_ENTRY(ICryptoGetTextPassword)
++  Z7_COM_QI_ENTRY(ICryptoGetNextPassword) // by abc321
+  #endif
+   // Z7_COM_QI_ENTRY(IProgress) // the code doesn't require it
+   Z7_COM_QI_END
+@@ -122,6 +127,7 @@
+ private:
+  #ifndef Z7_NO_CRYPTO
+   Z7_IFACE_COM7_IMP(ICryptoGetTextPassword)
++  Z7_IFACE_COM7_IMP(ICryptoGetNextPassword) // by abc321
+  #endif
+ 
+   bool _subArchiveMode;
+diff -ruN a/CPP/7zip/UI/Common/UpdateCallback.h b/CPP/7zip/UI/Common/UpdateCallback.h
+--- a/CPP/7zip/UI/Common/UpdateCallback.h
++++ b/CPP/7zip/UI/Common/UpdateCallback.h
+@@ -47,6 +47,8 @@
+   /* virtual HRESULT SetPassword(const UString &password) x */ \
+   virtual HRESULT CryptoGetTextPassword2(Int32 *passwordIsDefined, BSTR *password) x \
+   virtual HRESULT CryptoGetTextPassword(BSTR *password) x \
++  virtual HRESULT CryptoGetNextPassword(BSTR *password) x /* by abc321 */ \
++  virtual HRESULT CryptoPasswordValid() x /* by abc321 */ \
+   virtual HRESULT ShowDeleteFile(const wchar_t *name, bool isDir) x \
+ 
+   /*
+@@ -84,6 +86,8 @@
+   public IArchiveGetRootProps,
+   public ICryptoGetTextPassword2,
+   public ICryptoGetTextPassword,
++  //public ICryptoGetNextPassword, // by abc321
++  //public ICryptoPasswordValid, // by abc321
+   public ICompressProgressInfo,
+   public IInFileStream_Callback,
+   public CMyUnknownImp
+@@ -96,6 +100,8 @@
+     Z7_COM_QI_ENTRY(IArchiveGetRootProps)
+     Z7_COM_QI_ENTRY(ICryptoGetTextPassword2)
+     Z7_COM_QI_ENTRY(ICryptoGetTextPassword)
++    //Z7_COM_QI_ENTRY(ICryptoGetNextPassword) // by abc321
++    //Z7_COM_QI_ENTRY(ICryptoPasswordValid) // by abc321
+     Z7_COM_QI_ENTRY(ICompressProgressInfo)
+   Z7_COM_QI_END
+   Z7_COM_ADDREF_RELEASE
+@@ -112,6 +118,8 @@
+   Z7_IFACE_COM7_IMP(IArchiveGetRootProps)
+   Z7_IFACE_COM7_IMP(ICryptoGetTextPassword2)
+   Z7_IFACE_COM7_IMP(ICryptoGetTextPassword)
++  //Z7_IFACE_COM7_IMP(ICryptoGetNextPassword) // by abc321
++  //Z7_IFACE_COM7_IMP(ICryptoPasswordValid) // by abc321
+ 
+ 
+   void UpdateProcessedItemStatus(unsigned dirIndex);
+diff -ruN a/CPP/7zip/UI/Console/ExtractCallbackConsole.cpp b/CPP/7zip/UI/Console/ExtractCallbackConsole.cpp
+--- a/CPP/7zip/UI/Console/ExtractCallbackConsole.cpp
++++ b/CPP/7zip/UI/Console/ExtractCallbackConsole.cpp
+@@ -531,6 +531,34 @@
+   COM_TRY_END
+ }
+ 
++// by abc321 \/
++Z7_COM7F_IMF(CExtractCallbackConsole::CryptoGetNextPassword(BSTR *password))
++{
++	COM_TRY_BEGIN
++	MT_LOCK
++	return Open_CryptoGetNextPassword(password);
++	COM_TRY_END
++}
++
++Z7_COM7F_IMF(CExtractCallbackConsole::CryptoPasswordValid())
++{
++	ClosePercents_for_so();
++	COM_TRY_BEGIN
++	MT_LOCK
++	return Print_CryptoPasswordValid();
++	COM_TRY_END
++}
++
++// by keklick1337 \/
++Z7_COM7F_IMF(CExtractCallbackConsole::CryptoPasswordListIsUsed(Int32 *isUsed))
++{
++	COM_TRY_BEGIN
++	MT_LOCK
++	return Open_CryptoPasswordListIsUsed(isUsed);
++	COM_TRY_END
++}
++// by keklick1337 /\~
++// by abc321 /\~
+ #endif
+ 
+ 
+@@ -629,6 +657,12 @@
+ 
+   RINOK(CheckBreak2())
+ 
++  #ifndef Z7_NO_CRYPTO
++  // by keklick1337: every archive of the command line starts with the first password of the list again
++  if (PasswordReader)
++    SetPasswordReader(PasswordReader);
++  #endif
++
+   NumTryArcs++;
+   ThereIsError_in_Current = false;
+   ThereIsWarning_in_Current = false;
+diff -ruN a/CPP/7zip/UI/Console/ExtractCallbackConsole.h b/CPP/7zip/UI/Console/ExtractCallbackConsole.h
+--- a/CPP/7zip/UI/Console/ExtractCallbackConsole.h
++++ b/CPP/7zip/UI/Console/ExtractCallbackConsole.h
+@@ -91,6 +91,7 @@
+   public IFolderArchiveExtractCallback2,
+  #ifndef Z7_NO_CRYPTO
+   public ICryptoGetTextPassword,
++  public ICryptoGetNextPassword, // by abc321
+  #endif
+  #ifndef Z7_SFX
+   public IArchiveRequestMemoryUseCallback,
+@@ -104,6 +105,7 @@
+   Z7_COM_QI_ENTRY(IFolderArchiveExtractCallback2)
+  #ifndef Z7_NO_CRYPTO
+   Z7_COM_QI_ENTRY(ICryptoGetTextPassword)
++  Z7_COM_QI_ENTRY(ICryptoGetNextPassword) // by abc321
+  #endif
+  #ifndef Z7_SFX
+   Z7_COM_QI_ENTRY(IArchiveRequestMemoryUseCallback)
+@@ -119,6 +121,7 @@
+   Z7_IFACE_COM7_IMP(IFolderArchiveExtractCallback2)
+  #ifndef Z7_NO_CRYPTO
+   Z7_IFACE_COM7_IMP(ICryptoGetTextPassword)
++  Z7_IFACE_COM7_IMP(ICryptoGetNextPassword) // by abc321
+  #endif
+  #ifndef Z7_SFX
+   Z7_IFACE_COM7_IMP(IArchiveRequestMemoryUseCallback)
+diff -ruN a/CPP/7zip/UI/Console/List.cpp b/CPP/7zip/UI/Console/List.cpp
+--- a/CPP/7zip/UI/Console/List.cpp
++++ b/CPP/7zip/UI/Console/List.cpp
+@@ -1082,6 +1082,7 @@
+     bool enableHeaders, bool techMode,
+     #ifndef Z7_NO_CRYPTO
+     bool &passwordEnabled, UString &password,
++    CPasswordReader *passwordReader,
+     #endif
+     #ifndef Z7_SFX
+     const CObjectVector<CProperty> *props,
+@@ -1162,6 +1163,12 @@
+     openCallback.PasswordIsDefined = passwordEnabled;
+     openCallback.Password = password;
+ 
++    // by keklick1337: the password list (-fp). A new COpenCallbackConsole object is created for every
++    // archive, so the list is read from its first line for each archive.
++    openCallback.CmdLinePasswordIsDefined = passwordEnabled;
++    openCallback.CmdLinePassword = password;
++    openCallback.SetPasswordReader(passwordReader);
++
+     #endif
+ 
+     /*
+diff -ruN a/CPP/7zip/UI/Console/List.h b/CPP/7zip/UI/Console/List.h
+--- a/CPP/7zip/UI/Console/List.h
++++ b/CPP/7zip/UI/Console/List.h
+@@ -7,6 +7,8 @@
+ 
+ #include "../Common/LoadCodecs.h"
+ 
++class CPasswordReader; // by keklick1337 (-fp password list)
++
+ struct CListOptions
+ {
+   bool ExcludeDirItems;
+@@ -32,6 +34,7 @@
+     bool enableHeaders, bool techMode,
+   #ifndef Z7_NO_CRYPTO
+     bool &passwordEnabled, UString &password,
++    CPasswordReader *passwordReader, // by keklick1337: the -fp password list
+   #endif
+   #ifndef Z7_SFX
+     const CObjectVector<CProperty> *props,
+diff -ruN a/CPP/7zip/UI/Console/Main.cpp b/CPP/7zip/UI/Console/Main.cpp
+--- a/CPP/7zip/UI/Console/Main.cpp
++++ b/CPP/7zip/UI/Console/Main.cpp
+@@ -163,6 +163,7 @@
+     "  -o{Directory} : set Output directory\n"
+     #ifndef Z7_NO_CRYPTO
+     "  -p{Password} : set Password\n"
++    "  -fp{FileWithPassword[s]} : set FileWithPassword[s]\n" // by abc321
+     #endif
+     "  -r[-|0] : Recurse subdirectories for name search\n"
+     "  -sa{a|e|s} : set Archive name mode\n"
+@@ -803,6 +804,91 @@
+ void Set_ModuleDirPrefix_From_ProgArg0(const char *s);
+ #endif
+ 
++#ifndef Z7_NO_CRYPTO
++// by abc321 \/ (made a function by keklick1337, so that the list command can use it too)
++// The -fp{FileWithPassword[s]} switch: finds the file with the passwords
++// and creates the reader for it. Returns NULL, if there is no such file.
++static CPasswordReader *CreatePasswordFileReader(
++    const CArcCmdLineOptions &options,
++    CStdOutStream *percentsStream, unsigned consoleWidth)
++{
++  if (!options.PasswordFileEnabled)
++    return NULL;
++
++  HRESULT res;
++  CExtractScanConsole scan;
++  scan.Init(options.EnableHeaders ? g_StdStream : NULL,
++      g_ErrStream, percentsStream,
++      options.DisablePercents);
++  scan.SetWindowWidth(consoleWidth);
++
++  if (g_StdStream && options.EnableHeaders)
++    *g_StdStream << "Scanning the drive for file with passwords:" << endl;
++
++  scan.StartScanning();
++
++  FStringVector paths;
++  UStringVector fullPaths;
++  CDirItemsStat st;
++  {
++    CDirItems dirItems;
++    dirItems.Callback = &scan; // NULL;
++
++    {
++      NWildcard::CCensor arcCensor;
++      arcCensor.AddPreItem_NoWildcard(options.PasswordFile);
++      arcCensor.AddPathsToCensor(NWildcard::k_RelatPath);
++
++      res = EnumerateItems(
++          arcCensor,
++          NWildcard::k_RelatPath,
++          UString(), // addPathPrefix
++          dirItems
++      );
++      st = dirItems.Stat;
++      //RINOK(res)
++    }
++
++    FOR_VECTOR(i, dirItems.Items)
++    {
++      const CDirItem &dirItem = dirItems.Items[i];
++      if (!dirItem.IsDir())
++        paths.Add(dirItems.GetPhyPath(i));
++    }
++  }
++
++  if (paths.Size() > 0) {
++    unsigned i;
++
++    for (i = 0; i < paths.Size(); i++)
++    {
++      FString fullPath;
++      NFile::NDir::MyGetFullPathName(paths[i], fullPath);
++      fullPaths.Add(fs2us(fullPath));
++    }
++  }
++
++  scan.CloseScanning();
++  if (res == S_OK)
++  {
++    if (fullPaths.Size() > 0) {
++      if (options.EnableHeaders)
++        scan.PrintStat(st);
++    }
++    // by keklick1337: check that the file was found (the original code indexed an empty vector)
++    if (fullPaths.Size() > 0)
++    {
++      CPasswordReader *reader = new CPasswordReader(us2fs(fullPaths[0]));
++      if (reader->IsOpen())
++        return reader;
++      delete reader;
++    }
++  }
++  return NULL;
++}
++// by abc321 /\~
++#endif
++
+ int Main2(
+   #ifndef _WIN32
+   int numArgs, char *args[]
+@@ -1352,9 +1438,19 @@
+       CExtractCallbackConsole *ecs = new CExtractCallbackConsole;
+       CMyComPtr<IFolderArchiveExtractCallback> extractCallback = ecs;
+ 
++      // by abc321 \/ (the code was moved to CreatePasswordFileReader() by keklick1337)
++      #ifndef Z7_NO_CRYPTO
++      CPasswordReader *passwordReader = CreatePasswordFileReader(options, percentsStream, consoleWidth);
++      #endif
++      // by abc321 /\~
++
+       #ifndef Z7_NO_CRYPTO
+       ecs->PasswordIsDefined = options.PasswordEnabled;
+       ecs->Password = options.Password;
++      // by keklick1337: the password list (-fp) is used after the -p password
++      ecs->CmdLinePasswordIsDefined = options.PasswordEnabled;
++      ecs->CmdLinePassword = options.Password;
++      ecs->SetPasswordReader(passwordReader);
+       #endif
+ 
+       ecs->Init(g_StdStream, g_ErrStream, percentsStream, options.DisablePercents);
+@@ -1523,6 +1619,11 @@
+       lo.ExcludeFileItems = options.Censor.ExcludeFileItems;
+       lo.DisablePercents = options.DisablePercents;
+ 
++      #ifndef Z7_NO_CRYPTO
++      // by keklick1337: the password list (-fp) is also used by the list command
++      CPasswordReader *passwordReader = CreatePasswordFileReader(options, percentsStream, consoleWidth);
++      #endif
++
+       hresultMain = ListArchives(
+           lo,
+           codecs,
+@@ -1539,6 +1640,7 @@
+           #ifndef Z7_NO_CRYPTO
+           options.PasswordEnabled,
+           options.Password,
++          passwordReader, // by keklick1337
+           #endif
+           &options.Properties,
+           numErrors, numWarnings);
+diff -ruN a/CPP/7zip/UI/Console/OpenCallbackConsole.cpp b/CPP/7zip/UI/Console/OpenCallbackConsole.cpp
+--- a/CPP/7zip/UI/Console/OpenCallbackConsole.cpp
++++ b/CPP/7zip/UI/Console/OpenCallbackConsole.cpp
+@@ -93,6 +93,51 @@
+   return StringToBstr(Password, password);
+ }
+ 
++// by abc321 \/
++HRESULT COpenCallbackConsole::Open_CryptoGetNextPassword(BSTR *password)
++{
++	*password = NULL;
++	RINOK(CheckBreak2())
++
++	if (PasswordReader) {
++		ClosePercents();
++		Password = "";
++		PasswordBruteforced = false;
++		//RINOK(PasswordReader->GetNextPassword(&Password));
++		if (PasswordReader->GetNextPassword(&Password) == S_OK) {
++			if (wcslen(Password) > 0)
++				PasswordBruteforced = true;
++			return StringToBstr(Password, password);
++		}
++	}
++
++	return S_FALSE;
++}
++
++HRESULT COpenCallbackConsole::Print_CryptoPasswordValid()
++{
++	RINOK(CheckBreak2())
++
++		if (PasswordReader) {
++			if (_so && PasswordBruteforced && !PasswordPrinted && wcslen(Password) > 0) {
++				// Encoding to CP866 should implemented if needed
++				*_so << "Password '" << Password << "' is valid for archive" << endl;
++				PasswordPrinted = true;
++			}
++		}
++
++	return S_OK;
++}
++// by abc321 /\~
++
++// by keklick1337 \/
++HRESULT COpenCallbackConsole::Open_CryptoPasswordListIsUsed(Int32 *isUsed)
++{
++	*isUsed = BoolToInt(PasswordReader != NULL);
++	return S_OK;
++}
++// by keklick1337 /\~
++
+ /*
+ HRESULT COpenCallbackConsole::Open_GetPasswordIfAny(bool &passwordIsDefined, UString &password)
+ {
+diff -ruN a/CPP/7zip/UI/Console/OpenCallbackConsole.h b/CPP/7zip/UI/Console/OpenCallbackConsole.h
+--- a/CPP/7zip/UI/Console/OpenCallbackConsole.h
++++ b/CPP/7zip/UI/Console/OpenCallbackConsole.h
+@@ -9,6 +9,115 @@
+ 
+ #include "PercentPrinter.h"
+ 
++// by abc321 \/
++#ifndef Z7_NO_CRYPTO
++// by abc321 /\~
++
++#include "../../../Windows/FileIO.h"
++#include "../../../Common/MyBuffer.h"
++#include "../../../Common/StringConvert.h"
++
++// by abc321 \/
++// Password list file for the -fp{File} switch: one password per line.
++// The original version (by abc321) used std::wifstream with a codecvt facet and
++// opened the file through a narrowed copy of the name, which works for ASCII names only.
++// Rewritten by keklick1337: the file is read as bytes with the 7-Zip file API (Unicode
++// names on all systems), every line is decoded as UTF-8 (a UTF-8 BOM and CRLF line
++// endings are accepted), empty lines are skipped. Restart() reads the list again from
++// the beginning (it is used for every new archive on the command line).
++class CPasswordReader
++{
++private:
++	NWindows::NFile::NIO::CInFile File;
++	FString FileName;
++	bool IsOpened;
++	bool FirstLineGot;
++	CBuffer<Byte> Buffer;
++	size_t BufSize;
++	size_t BufPos;
++
++	bool ReadLine(AString &line)
++	{
++		line.Empty();
++		for (;;)
++		{
++			if (BufPos == BufSize)
++			{
++				size_t processed = 0;
++				if (!File.ReadFull(Buffer, Buffer.Size(), processed))
++					return false;
++				if (processed == 0)
++					return !line.IsEmpty();
++				BufSize = processed;
++				BufPos = 0;
++			}
++			const Byte b = Buffer[BufPos++];
++			if (b == '\n')
++				return true;
++			line += (char)b;
++		}
++	}
++
++public:
++	CPasswordReader(CFSTR fileName):
++		IsOpened(false),
++		FirstLineGot(false),
++		BufSize(0),
++		BufPos(0)
++	{
++		Buffer.Alloc(1 << 16);
++		FileName = fileName;
++		IsOpened = File.Open(fileName);
++	}
++
++	~CPasswordReader()
++	{
++		File.Close();
++	}
++
++	bool IsOpen() const { return IsOpened; }
++
++	// by keklick1337: the next archive starts with the first password of the list again
++	void Restart()
++	{
++		File.Close();
++		IsOpened = File.Open(FileName);
++		FirstLineGot = false;
++		BufSize = 0;
++		BufPos = 0;
++	}
++
++	// S_OK : the next password is in (*Password)
++	// S_FALSE : there is no more password (end of the list or the file can't be opened)
++	HRESULT GetNextPassword(UString *Password)
++	{
++		Password->Empty();
++		if (!IsOpened)
++			return S_FALSE;
++		for (;;)
++		{
++			AString line;
++			if (!ReadLine(line))
++				return S_FALSE;
++			if (!FirstLineGot)
++			{
++				FirstLineGot = true;
++				// UTF-8 byte order mark
++				if (line.Len() >= 3 && (Byte)line[0] == 0xEF && (Byte)line[1] == 0xBB && (Byte)line[2] == 0xBF)
++					line.Delete(0, 3);
++			}
++			if (!line.IsEmpty() && line.Back() == '\r')
++				line.DeleteFrom(line.Len() - 1);
++			if (line.IsEmpty())
++				continue;
++			*Password = MultiByteToUnicodeString(line, CP_UTF8);
++			return S_OK;
++		}
++	}
++};
++#endif
++// by abc321 /\~
++
+ class COpenCallbackConsole: public IOpenCallbackUI
+ {
+ protected:
+@@ -43,6 +152,10 @@
+       #ifndef Z7_NO_CRYPTO
+       , PasswordIsDefined(false)
+       // , PasswordWasAsked(false)
++	  , PasswordReader(NULL) // by abc321
++	  , PasswordBruteforced(false) // by abc321
++	  , PasswordPrinted(false) // by abc321
++	  , CmdLinePasswordIsDefined(false) // by keklick1337
+       #endif
+       
+       {}
+@@ -67,6 +180,42 @@
+   bool PasswordIsDefined;
+   // bool PasswordWasAsked;
+   UString Password;
++  CPasswordReader *PasswordReader; // by abc321
++  bool PasswordBruteforced; // by abc321
++  bool PasswordPrinted; // by abc321
++
++  // by keklick1337 \/
++  // The password given with -p (if any). It is tried first for every archive,
++  // the list (-fp) is tried after it.
++  bool CmdLinePasswordIsDefined;
++  UString CmdLinePassword;
++
++  // Connects the password list and sets the state for a new archive:
++  // the list is read from its first line again, the first password to try is
++  // the -p password or, without -p, the first line of the list.
++  // CmdLinePasswordIsDefined / CmdLinePassword must be set before the call.
++  void SetPasswordReader(CPasswordReader *reader)
++  {
++    PasswordReader = reader;
++    if (!reader)
++      return;
++    reader->Restart();
++    PasswordIsDefined = CmdLinePasswordIsDefined;
++    Password = CmdLinePassword;
++    PasswordBruteforced = false;
++    PasswordPrinted = false;
++    if (!PasswordIsDefined)
++    {
++      UString p;
++      if (reader->GetNextPassword(&p) == S_OK && !p.IsEmpty())
++      {
++        Password = p;
++        PasswordIsDefined = true;
++        PasswordBruteforced = true;
++      }
++    }
++  }
++  // by keklick1337 /\~
+   #endif
+ };
+ 
+diff -ruN a/CPP/7zip/UI/Console/UpdateCallbackConsole.cpp b/CPP/7zip/UI/Console/UpdateCallbackConsole.cpp
+--- a/CPP/7zip/UI/Console/UpdateCallbackConsole.cpp
++++ b/CPP/7zip/UI/Console/UpdateCallbackConsole.cpp
+@@ -881,6 +881,70 @@
+   COM_TRY_END
+ }
+ 
++// by abc321 \/
++HRESULT CUpdateCallbackConsole::CryptoGetNextPassword(BSTR *password)
++{
++	COM_TRY_BEGIN
++
++	*password = NULL;
++
++#ifdef Z7_NO_CRYPTO
++
++	return E_NOTIMPL;
++
++#else
++
++	if (!PasswordIsDefined)
++	{
++		{
++			RINOK(GetPassword_HRESULT(_so, Password))
++			PasswordIsDefined = true;
++		}
++	}
++	return StringToBstr(Password, password);
++
++#endif
++	COM_TRY_END
++}
++
++HRESULT CUpdateCallbackConsole::CryptoPasswordValid()
++{
++	COM_TRY_BEGIN
++
++#ifdef Z7_NO_CRYPTO
++
++	return E_NOTIMPL;
++
++#else
++
++	return S_OK;
++
++#endif
++	COM_TRY_END
++}
++
++// by keklick1337 \/
++// the update commands don't use a password list
++HRESULT CUpdateCallbackConsole::CryptoPasswordListIsUsed(Int32 *isUsed)
++{
++	COM_TRY_BEGIN
++
++	*isUsed = 0;
++
++#ifdef Z7_NO_CRYPTO
++
++	return E_NOTIMPL;
++
++#else
++
++	return S_OK;
++
++#endif
++	COM_TRY_END
++}
++// by keklick1337 /\~
++// by abc321 /\~
++
+ HRESULT CUpdateCallbackConsole::ShowDeleteFile(const wchar_t *name, bool isDir)
+ {
+   if (StdOutMode)
+diff -ruN a/CPP/7zip/UI/Console/UpdateCallbackConsole.h b/CPP/7zip/UI/Console/UpdateCallbackConsole.h
+--- a/CPP/7zip/UI/Console/UpdateCallbackConsole.h
++++ b/CPP/7zip/UI/Console/UpdateCallbackConsole.h
+@@ -122,6 +122,8 @@
+   bool PasswordIsDefined;
+   bool AskPassword;
+   UString Password;
++  // by keklick1337
++  HRESULT CryptoPasswordListIsUsed(Int32 *isUsed);
+   #endif
+ 
+   CUpdateCallbackConsole():
+diff -ruN a/CPP/Common/Wildcard.cpp b/CPP/Common/Wildcard.cpp
+--- a/CPP/Common/Wildcard.cpp
++++ b/CPP/Common/Wildcard.cpp
+@@ -302,6 +302,15 @@
+       finish = delta - 1;
+   }
+   
++  // by abc321
++  if (Reverse) {
++    if (!isFile)
++      return false;
++    start = delta;
++    finish = delta;
++  }
++  // by abc321
++
+   for (int d = start; d <= finish; d++)
+   {
+     unsigned i;
+@@ -610,8 +619,17 @@
+   if (path.IsEmpty())
+     throw "Empty file path";
+ 
++// by abc321
++  UString path2 = path;
++  bool Reverse = false;
++  if (path.Len() > 1 && (UString)(path.RightPtr(2)) == L"$?") {
++    Reverse = true;
++    path2 = path.Left(path.Len() - 2);
++  }
++// by abc321
++
+   UStringVector pathParts;
+-  SplitPathToParts(path, pathParts);
++  SplitPathToParts(path2, pathParts); // by abc321 - path variable changed to path2
+ 
+   CCensorPathProps props2 = props;
+ 
+@@ -727,11 +745,20 @@
+   }
+   */
+ 
++  // by abc321
++  if (Reverse) {
++    forFile = true;
++    forDir = true;
++    props2.Recursive = false;
++  }
++  // by abc321
++
+   CItem item;
+   item.PathParts = pathParts;
+   item.ForDir = forDir;
+   item.ForFile = forFile;
+   item.Recursive = props2.Recursive;
++  item.Reverse = Reverse; // by abc321
+   item.WildcardMatching = props2.WildcardMatching;
+   Pairs[(unsigned)index].Head.AddItem(include, item, ignoreWildcardIndex);
+ }
+diff -ruN a/CPP/Common/Wildcard.h b/CPP/Common/Wildcard.h
+--- a/CPP/Common/Wildcard.h
++++ b/CPP/Common/Wildcard.h
+@@ -36,6 +36,7 @@
+   bool Recursive;
+   bool ForFile;
+   bool ForDir;
++  bool Reverse; // by abc321
+   bool WildcardMatching;
+   
+   #ifdef _WIN32

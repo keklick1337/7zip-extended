@@ -13,132 +13,107 @@
 #ifndef Z7_NO_CRYPTO
 // by abc321 /\~
 
-#include <iostream>
-#include <fstream>
-#include <string>
+#include "../../../Windows/FileIO.h"
+#include "../../../Common/MyBuffer.h"
+#include "../../../Common/StringConvert.h"
 
 // by abc321 \/
-#include <locale>
-#include <codecvt>
-#include <cstdlib>
-
+// Password list file for the -fp{File} switch: one password per line.
+// The original version (by abc321) used std::wifstream with a codecvt facet and
+// opened the file through a narrowed copy of the name, which works for ASCII names only.
+// Rewritten by keklick1337: the file is read as bytes with the 7-Zip file API (Unicode
+// names on all systems), every line is decoded as UTF-8 (a UTF-8 BOM and CRLF line
+// endings are accepted), empty lines are skipped. Restart() reads the list again from
+// the beginning (it is used for every new archive on the command line).
 class CPasswordReader
 {
 private:
-#ifndef Z7_ASCII_PASSWORD_FILE
-	std::wifstream PasswordFile;
-#else
-	std::ifstream PasswordFile;  // ASCII file
-	//std::basic_ifstream<char32_t> PasswordFile;
-#endif
+	NWindows::NFile::NIO::CInFile File;
+	FString FileName;
+	bool IsOpened;
+	bool FirstLineGot;
+	CBuffer<Byte> Buffer;
+	size_t BufSize;
+	size_t BufPos;
+
+	bool ReadLine(AString &line)
+	{
+		line.Empty();
+		for (;;)
+		{
+			if (BufPos == BufSize)
+			{
+				size_t processed = 0;
+				if (!File.ReadFull(Buffer, Buffer.Size(), processed))
+					return false;
+				if (processed == 0)
+					return !line.IsEmpty();
+				BufSize = processed;
+				BufPos = 0;
+			}
+			const Byte b = Buffer[BufPos++];
+			if (b == '\n')
+				return true;
+			line += (char)b;
+		}
+	}
+
 public:
-	CPasswordReader(UString PasswordFileName) {
-#ifndef Z7_ASCII_PASSWORD_FILE
-#ifdef _MSC_VER
-		const std::locale empty_locale = std::locale::empty();
-#else
-		const std::locale empty_locale = std::locale();
-#endif
-		typedef std::codecvt_utf8_utf16<wchar_t> converter_type;
-		const converter_type* converter = new converter_type;
-		const std::locale utf8_utf16_locale = std::locale(empty_locale, converter);
-#ifdef _MSC_VER
-		PasswordFile.open(PasswordFileName);
-#else
-		std::wstring wFileName(PasswordFileName);
-		std::string fileName(wFileName.begin(), wFileName.end());
-		PasswordFile.open(fileName);
-#endif
-		if (PasswordFile.is_open())
-			PasswordFile.imbue(utf8_utf16_locale);
-#else
-		PasswordFile.open(PasswordFileName); // ASCII file
-		//PasswordFile.open(PasswordFileName, std::ios::in | std::ios::binary);
-#endif
+	CPasswordReader(CFSTR fileName):
+		IsOpened(false),
+		FirstLineGot(false),
+		BufSize(0),
+		BufPos(0)
+	{
+		Buffer.Alloc(1 << 16);
+		FileName = fileName;
+		IsOpened = File.Open(fileName);
 	}
 
-	~CPasswordReader() {
-		if (PasswordFile)
-			if (PasswordFile.is_open())
-				PasswordFile.close();
+	~CPasswordReader()
+	{
+		File.Close();
 	}
 
-	HRESULT GetNextPassword(UString *Password) {
-#ifndef Z7_ASCII_PASSWORD_FILE
-		/*if (auto f = std::wofstream(L"C:\\Users\\ADMINI~1.YSE\\DOCUME~1\\VISUAL~1\\Projects\\7Z2407~1\\_test\\125.txt")) {
-			f.imbue(std::locale(std::locale(),
-				new std::codecvt_utf8_utf16<wchar_t>)); // assumes wchar_t is UTF-16
-			f << L"кошка 日本国\n";
-			f << L"𝟐𝟔𝟎𝐤/\n";
-		}*/
+	bool IsOpen() const { return IsOpened; }
 
-		std::wstring line;
-		*Password = "";
-		if (PasswordFile.is_open()) {
-			unsigned i = 0;
-			while (i == 0) {
-				if (std::getline(PasswordFile, line)) {
-					for (i = 0; ((line[i] != 0) && (line[i] != U'\r')); i++);
-					if ((i > 0) && (line[i] == U'\r')) {
-						line[i] = 0;
-						i--;
-					}
-					if (i > 0) {
-						wchar_t  *ws = &line[0]; // line.c_str();
-						*Password = ws;
-					}
+	// by keklick1337: the next archive starts with the first password of the list again
+	void Restart()
+	{
+		File.Close();
+		IsOpened = File.Open(FileName);
+		FirstLineGot = false;
+		BufSize = 0;
+		BufPos = 0;
+	}
 
-				}
-				else {
-#ifdef _MSC_VER
-					return ERROR_END_OF_MEDIA;
-#else
-					return SZ_ERROR_FAIL;
-#endif
-				}
+	// S_OK : the next password is in (*Password)
+	// S_FALSE : there is no more password (end of the list or the file can't be opened)
+	HRESULT GetNextPassword(UString *Password)
+	{
+		Password->Empty();
+		if (!IsOpened)
+			return S_FALSE;
+		for (;;)
+		{
+			AString line;
+			if (!ReadLine(line))
+				return S_FALSE;
+			if (!FirstLineGot)
+			{
+				FirstLineGot = true;
+				// UTF-8 byte order mark
+				if (line.Len() >= 3 && (Byte)line[0] == 0xEF && (Byte)line[1] == 0xBB && (Byte)line[2] == 0xBF)
+					line.Delete(0, 3);
 			}
+			if (!line.IsEmpty() && line.Back() == '\r')
+				line.DeleteFrom(line.Len() - 1);
+			if (line.IsEmpty())
+				continue;
+			*Password = MultiByteToUnicodeString(line, CP_UTF8);
+			return S_OK;
 		}
-		else {
-#ifdef _MSC_VER
-			return ERROR_FILE_INVALID;
-#else
-			return ERROR_FILE_NOT_FOUND;
-#endif
-		}
-		return S_OK;
-#else
-		std::string line;
-		//std::u32string line{};
-		char buffer[2500];
-		*Password = "";
-		if (PasswordFile.is_open()) {
-			int i = 0;
-			while (i == 0) {
-				if (PasswordFile.getline(buffer, sizeof(buffer), U'\n')) {
-					for (i = 0; (i < sizeof(buffer)) && (buffer[i] != 0) && (buffer[i] != U'\r'); i++) {}
-					if (i > 0) {
-						*Password = buffer;
-					}
-				}
-				else {
-#ifdef _MSC_VER
-					return ERROR_END_OF_MEDIA;
-#else
-					return SZ_ERROR_FAIL;
-#endif
-				}
-			}
-		}
-		else {
-#ifdef _MSC_VER
-			return ERROR_FILE_INVALID;
-#else
-			return ERROR_FILE_NOT_FOUND;
-#endif
-		}
-		return S_OK;
-#endif
-	};
+	}
 };
 #endif
 // by abc321 /\~
@@ -180,6 +155,7 @@ public:
 	  , PasswordReader(NULL) // by abc321
 	  , PasswordBruteforced(false) // by abc321
 	  , PasswordPrinted(false) // by abc321
+	  , CmdLinePasswordIsDefined(false) // by keklick1337
       #endif
       
       {}
@@ -207,6 +183,39 @@ public:
   CPasswordReader *PasswordReader; // by abc321
   bool PasswordBruteforced; // by abc321
   bool PasswordPrinted; // by abc321
+
+  // by keklick1337 \/
+  // The password given with -p (if any). It is tried first for every archive,
+  // the list (-fp) is tried after it.
+  bool CmdLinePasswordIsDefined;
+  UString CmdLinePassword;
+
+  // Connects the password list and sets the state for a new archive:
+  // the list is read from its first line again, the first password to try is
+  // the -p password or, without -p, the first line of the list.
+  // CmdLinePasswordIsDefined / CmdLinePassword must be set before the call.
+  void SetPasswordReader(CPasswordReader *reader)
+  {
+    PasswordReader = reader;
+    if (!reader)
+      return;
+    reader->Restart();
+    PasswordIsDefined = CmdLinePasswordIsDefined;
+    Password = CmdLinePassword;
+    PasswordBruteforced = false;
+    PasswordPrinted = false;
+    if (!PasswordIsDefined)
+    {
+      UString p;
+      if (reader->GetNextPassword(&p) == S_OK && !p.IsEmpty())
+      {
+        Password = p;
+        PasswordIsDefined = true;
+        PasswordBruteforced = true;
+      }
+    }
+  }
+  // by keklick1337 /\~
   #endif
 };
 
